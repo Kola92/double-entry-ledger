@@ -1,3 +1,65 @@
 # Double-entry ledger with bank reconciliation
 
-In progress. A ledger that records money the way a bank does: every movement balances, and history is reversed, never edited.
+A service that records money the way a bank does. Every movement is written as at least two lines that cancel
+out, history is never edited, and the books are checked against a bank statement.
+
+**Status: in progress, step 1 of 10.** The repository, the tool chain and CI are in place. There is no money code
+yet. This README says what exists today, and grows with each step.
+
+## What it will show
+
+1. Fifty transfers hit one wallet at once, and the balance never drifts by a kobo.
+2. Every entry sums to zero, and history can only be reversed, never edited.
+3. A bank statement arrives with planted errors, and reconciliation catches and names each one.
+
+## Stack
+
+| Part     | Choice                                                 |
+| -------- | ------------------------------------------------------ |
+| API      | NestJS on Node, TypeScript                             |
+| Database | PostgreSQL 18 on Neon, plain SQL through `pg`, no ORM  |
+| Rules    | `packages/domain`, pure functions with no database     |
+| Web      | Vue 3, Vite, Vue Router, Pinia, served as static files |
+| Tests    | Vitest everywhere                                      |
+| CI       | GitHub Actions on Linux and Windows                    |
+
+Why each choice was made, and what it costs, is in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Layout
+
+```
+apps/api          NestJS API (today: GET /health)
+apps/web          Vue app (today: one component)
+packages/domain   The ledger's rules as pure functions (step 2)
+scripts           The checks CI runs
+docs              Decisions and the build log
+```
+
+## Running it
+
+Needs Node 22.13 or newer.
+
+```bash
+npm ci
+npm run format:check
+npm run lint
+npm run typecheck
+npm run build
+npm test
+```
+
+`npm test` needs no database. `npm run test:db` needs `DATABASE_URL` pointing at a Postgres 18 server (see
+`.env.example`). Without one it fails rather than skipping, so a missing database can't hide.
+
+## What CI checks on every push
+
+| Job       | Checks                                                                                               |
+| --------- | ---------------------------------------------------------------------------------------------------- |
+| `linux`   | Format, lint, type check, build, `npm test`, and `npm run test:db` against Postgres 18.7, on Node 24 |
+| `windows` | Format, lint, type check, build and `npm test`, on Node 22.22.3                                      |
+| `counts`  | Both systems passed the same number of tests, and no suite skipped anything                          |
+| `history` | Every commit's author, every commit message and every tracked file, across the whole history         |
+
+## Build log
+
+What I built at each step, and why, is in [docs/BUILD_LOG.md](docs/BUILD_LOG.md).

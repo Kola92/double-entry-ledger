@@ -1,0 +1,126 @@
+# Decisions
+
+Each decision answers three questions: what problem does it solve, what was traded away, and what breaks if it
+changes.
+
+## ADR-001: The stack
+
+Date: 28 Dec 2026. Status: accepted.
+
+### Decision
+
+| Part            | Choice                                                                    | Version                |
+| --------------- | ------------------------------------------------------------------------- | ---------------------- |
+| Layout          | npm workspaces: `apps/api`, `apps/web`, `packages/domain`                 | npm 10                 |
+| Language        | TypeScript, `strict` on                                                   | 6.0.3, pinned `~6.0.3` |
+| API             | NestJS                                                                    | 12.7                   |
+| Database access | `pg`, plain SQL, no ORM or query builder                                  | 8.23                   |
+| Migrations      | Numbered plain `.sql` files and a small runner, run as the database owner | no package             |
+| Database        | PostgreSQL on Neon Free, in Frankfurt                                     | 18                     |
+| Rules           | `packages/domain`, pure functions with no runtime dependencies            | n/a                    |
+| Web             | Vue 3 with `<script setup>`, Vite, Vue Router, Pinia                      | Vue 3.5, Vite 8.4      |
+| Tests           | Vitest for all three packages                                             | 5.1                    |
+| Component tests | `@vue/test-utils` with `happy-dom`                                        | 2.6, 21.0              |
+| Lint            | ESLint with `typescript-eslint` (typed rules) and `eslint-plugin-vue`     | 10.17, 8.78, 10.14     |
+| Format          | Prettier                                                                  | 3.10                   |
+| Vue type check  | `vue-tsc`                                                                 | 3.4                    |
+| Hosting         | API on Render Free in Frankfurt; web as static files on Vercel            | n/a                    |
+| Node            | 22 on Windows, 24 on Linux and Render                                     | engines `>=22.13`      |
+
+### Why, part by part
+
+**NestJS.**
+
+- Solves: a typed API with modules and dependency injection, close to how Angular is built, with interactive
+  API docs generated from the same code.
+- Traded away: more boilerplate than a minimal framework.
+- Breaks if it changes: only `apps/api`. The rules and the database don't know NestJS exists.
+
+**`pg` and plain SQL.**
+
+- Solves: the row locks, the lock order, `ON CONFLICT DO NOTHING` and the transaction boundary are the point of
+  this project. They have to be visible in the code, where a reader can check them.
+- Traded away: no types generated from the schema. Each query has a hand-written row type, checked by tests
+  against a real database.
+- Breaks if it changes: an ORM would hide the locks and the transaction, which is the thing being proven.
+
+**A small migration runner instead of a package.**
+
+- Solves: migrations create roles, triggers and grants, and must run as the owner. Plain numbered files show
+  exactly what runs.
+- Traded away: no down migrations. A mistake is fixed by a new migration, the same rule the ledger follows.
+- Breaks if it changes: only `apps/api/migrations`.
+
+**Pure rules in `packages/domain`.**
+
+- Solves: posting rules, money parsing, hold maths and the reconciliation matcher can be tested on any machine
+  with no database.
+- Traded away: some rules exist twice, in TypeScript and as database constraints. That's deliberate: the code
+  gives a clear error, and the database is the safety net if the code is wrong.
+- Breaks if it changes: those tests would need Postgres to run.
+
+**Vue 3, as static files.**
+
+- Solves: I want depth in Vue to go with Angular and React. A static site loads at once, even while the free API
+  is asleep, so the first visit can show a recorded run.
+- Traded away: build speed, since Vue isn't my deepest framework, and no server rendering, which this app
+  doesn't need.
+- Breaks if it changes: only `apps/web`. The API contract doesn't care.
+
+**Vitest for everything.**
+
+- Solves: one runner and one way to count tests on every system, so "the same number passed" means something.
+- Traded away: NestJS's own guides assume Jest, so its testing examples need small changes.
+- Breaks if it changes: the `counts` job, which reads Vitest's JSON report.
+
+**TypeScript 6.0, not 7.**
+
+- Solves: `typescript-eslint` 8.78 supports TypeScript below 6.1 only. On 7.1, typed linting stops, and the lint
+  gate could never pass.
+- Traded away: TypeScript 7's faster compiler, which a project this size won't miss.
+- Breaks if it changes: lint. It moves to 7 when `typescript-eslint` supports it.
+
+**No extra compiler for decorators.** Vitest 5.1 compiles Nest's decorators, including their type metadata,
+from `apps/api/tsconfig.json` alone. The injection test proves it: it passes with `emitDecoratorMetadata` on,
+and fails with it off. One less native binary to install.
+
+**Two test settings that protect the counts.**
+
+- Tests run from `src` only. After a build, `dist` holds compiled copies, and counting them made one test
+  report as two.
+- Vitest's disk cache (`fsModuleCache`) is off in every project. With it on, a `tsconfig` change wasn't
+  noticed, so a broken setting still passed. Setting it once in the root config isn't enough: each project
+  keeps its own.
+
+**ESLint with typed rules, Prettier and `vue-tsc`.**
+
+- Solves: typed rules catch mistakes that compile fine, such as a Promise that's never awaited. Prettier ends
+  formatting debates, and `vue-tsc` type-checks templates, which `tsc` can't read.
+- Traded away: linting is slower, because it runs the type checker.
+- Breaks if it changes: the gates in CI.
+
+**Node 22 on Windows, 24 on Linux and Render.**
+
+- Solves: one of my machines runs Node 22, and the Windows job matches it, so a pass there means a pass on that
+  machine. Linux and the host run the current LTS. The code is tested on both majors.
+- Traded away: Node 22's support ends in April 2027. Moving up is a one-line change in CI.
+- Breaks if it changes: Vitest 5.1 needs Node 22.12 or newer and ESLint 10 needs 22.13, so `engines` says
+  `>=22.13`.
+
+**Postgres 18.** Neon's default for new projects. CI runs `postgres:18.7`. Neon applies minor updates itself, so
+the database test pins the major version and prints the full one.
+
+**Neon, Render and Vercel.**
+
+- Solves: all three are free with no card. The API and the database are both in Frankfurt, so each query stays
+  short. Vercel serves the static site from its global network.
+- Traded away: the API and the database sleep when idle. The first visit is designed around that.
+- Breaks if it changes: the free-tier budget.
+
+**`ignore-scripts=true` in `.npmrc`.** Install scripts in dependencies don't run. None of the current packages
+need one, and it closes a common way for a compromised package to run code on install.
+
+### Known issues
+
+`npm audit` on 28 Dec 2026: 5 moderate findings, all through `@vue/test-utils` 2.6.0, which runs only in tests.
+`npm audit fix --force` would downgrade it, so it isn't used. Revisit when a fixed version is released.
