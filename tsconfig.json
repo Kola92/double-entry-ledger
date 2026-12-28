@@ -1,0 +1,11 @@
+{
+  // Covers the tool config files, so they're type-checked and linted like the code.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": ["vitest.config.ts", "vitest.db.config.ts", "packages/domain/vitest.config.ts", "apps/api/*.mts"]
+}
