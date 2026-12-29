@@ -3,8 +3,9 @@
 A service that records money the way a bank does. Every movement is written as at least two lines that cancel
 out, history is never edited, and the books are checked against a bank statement.
 
-**Status: in progress, step 1 of 10.** The repository, the tool chain and CI are in place. There is no money code
-yet. This README says what exists today, and grows with each step.
+**Status: in progress, step 2 of 10.** The repository, the tool chain and CI are in place, and the ledger's rules
+exist as tested pure functions. Nothing talks to a database yet. This README says what exists today, and grows
+with each step.
 
 ## What it will show
 
@@ -26,6 +27,12 @@ Parts marked planned arrive with their step.
 | CI       | GitHub Actions on Linux and Windows                                                      |
 
 Why each choice was made, and what it costs, is in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## The rules
+
+`packages/domain` holds every rule as a pure function. Amounts are whole kobo as `bigint`, and travel in JSON as
+strings. Each movement posts through one check: two or more lines, one currency, debits equal credits, and no wallet
+below zero. A refusal comes back as a code, such as `INSUFFICIENT_FUNDS`, never as an exception.
 
 ## Layout
 

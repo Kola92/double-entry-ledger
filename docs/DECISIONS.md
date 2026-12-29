@@ -124,3 +124,33 @@ need one, and it closes a common way for a compromised package to run code on in
 
 `npm audit` on 28 Dec 2026: 5 moderate findings, all through `@vue/test-utils` 2.6.0, which runs only in tests.
 `npm audit fix --force` would downgrade it, so it isn't used. Revisit when a fixed version is released.
+
+## ADR-002: Captured money goes to a wallet named when the hold is placed
+
+Date: 28 Dec 2026. Status: accepted.
+
+**Decision.** A hold names two wallets: the payer, whose money is reserved, and the receiver. Capturing it posts a
+transfer from the payer to the receiver, for up to the held amount, and releases the rest.
+
+Example: Ada books a hotel. NGN 5,000 of hers is held for the hotel's wallet. At checkout the hotel captures NGN 3,000.
+NGN 3,000 moves to the hotel, and the other NGN 2,000 is Ada's to spend again.
+
+- **Solves:** every entry needs a second side, and the design didn't say who receives captured money. Naming the
+  receiver up front also means Ada knows who can take the money before it's reserved.
+- **Traded away:** a capture can't pay out to a bank. A payout does that, as its own movement.
+- **Breaks if it changes:** only deposits and payouts touch the bank, so only they are reconciled against the bank
+  statement. A capture to the bank would add a third kind of bank movement to reconciliation. The `holds` table also
+  gets a receiver column in step 3.
+
+## ADR-003: The largest single movement is NGN 1 billion
+
+Date: 28 Dec 2026. Status: accepted.
+
+**Decision.** Every amount is from 1 kobo to 100,000,000,000 kobo (NGN 1 billion). Anything larger is refused with
+`AMOUNT_TOO_LARGE`, before any balance is touched.
+
+- **Solves:** a Postgres `bigint` stops at about 9.2 quintillion kobo. With this cap, a full demo book of 500 entries
+  moves at most NGN 500 billion, far below that ceiling, so no balance can overflow.
+- **Traded away:** one more rule to explain.
+- **Breaks if it changes:** a cap near the ceiling would let a balance overflow, and the visitor would see a raw
+  database error instead of a clear refusal.
