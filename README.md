@@ -14,14 +14,16 @@ yet. This README says what exists today, and grows with each step.
 
 ## Stack
 
-| Part     | Choice                                                 |
-| -------- | ------------------------------------------------------ |
-| API      | NestJS on Node, TypeScript                             |
-| Database | PostgreSQL 18 on Neon, plain SQL through `pg`, no ORM  |
-| Rules    | `packages/domain`, pure functions with no database     |
-| Web      | Vue 3, Vite, Vue Router, Pinia, served as static files |
-| Tests    | Vitest everywhere                                      |
-| CI       | GitHub Actions on Linux and Windows                    |
+Parts marked planned arrive with their step.
+
+| Part     | Choice                                                                                   |
+| -------- | ---------------------------------------------------------------------------------------- |
+| API      | NestJS on Node, TypeScript                                                               |
+| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon: planned (step 7)          |
+| Rules    | `packages/domain`, pure functions with no database                                       |
+| Web      | Vue 3 and Vite. Vue Router and Pinia: planned (step 9). Static hosting: planned (step 7) |
+| Tests    | Vitest everywhere                                                                        |
+| CI       | GitHub Actions on Linux and Windows                                                      |
 
 Why each choice was made, and what it costs, is in [docs/DECISIONS.md](docs/DECISIONS.md).
 
@@ -30,7 +32,7 @@ Why each choice was made, and what it costs, is in [docs/DECISIONS.md](docs/DECI
 ```
 apps/api          NestJS API (today: GET /health)
 apps/web          Vue app (today: one component)
-packages/domain   The ledger's rules as pure functions (step 2)
+packages/domain   The ledger's rules as pure functions
 scripts           The checks CI runs
 docs              Decisions and the build log
 ```
@@ -59,6 +61,10 @@ npm test
 | `windows` | Format, lint, type check, build and `npm test`, on Node 22.22.3                                      |
 | `counts`  | Both systems passed the same number of tests, and no suite skipped anything                          |
 | `history` | Every commit's author, every commit message and every tracked file, across the whole history         |
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
 
 ## Build log
 
