@@ -1,6 +1,9 @@
-// The ledger's rules live in this package as pure functions, so they can be tested with no database.
-// Step 1 only proves the package builds and loads. The money code arrives in step 2.
+// The ledger's rules as pure functions: no database, no clock, no network. A caller says what happened, and
+// the rules say "allowed" or "not allowed, and here's why". Postgres and locks come later and call these.
 
-/** The one currency the ledger books in. Amounts are whole kobo. */
-export const LEDGER_CURRENCY = 'NGN' as const;
-export type LedgerCurrency = typeof LEDGER_CURRENCY;
+export * from './result.js';
+export * from './money.js';
+export * from './accounts.js';
+export * from './entries.js';
+export * from './reversals.js';
+export * from './holds.js';
