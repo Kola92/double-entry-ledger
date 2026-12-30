@@ -158,6 +158,20 @@ pauses a posting at exactly that point and runs the cleanup alongside it.
 error, to see whether anything would still notice. Three things did: the posting compares the database's balance after
 each line with the rules' answer, the books check found lines out of order, and a unit test on the error codes.
 
-**What I proved.** The brief listed 11 ways to break this step, and each one fails a test. I ran the ones that are races 5
-times each, because a race can pass by luck. I broke 12 more things of my own, one guard at a time. Eleven fail a test. One
-can't: if the check that every named account was locked is removed, the next step refuses the same posting the same way.
+**What I proved, and what I missed.** The brief listed 11 ways to break this step, and each one fails a test. I ran the ones
+that are races 5 times each, because a race can pass by luck. Then I broke 12 more things of my own, and 11 failed a test.
+
+That wasn't everything. In review, four more lines could be broken with every test still passing: using `now()` instead of
+`clock_timestamp()`, once when expiring holds and once when checking the book, leaving out the `ROLLBACK` before a retry
+returns its saved receipt, and the claim that a retry's receipt was identical text. Each now has a test that fails without
+it. Two guards still can't be caught on their own, because a second check backs each one: the check that every named
+account was locked, and closing a connection whose rollback failed, which `pg-pool` also does by itself.
+
+**The crash I didn't see coming.** The pool had an `error` handler, for connections that die while idle. But `pg-pool` takes
+its listener off a connection while it's handed out. So if the database dropped a connection in the middle of a posting,
+the error had nowhere to go, and Node ended the whole process. One visitor's dropped connection would have taken the API
+down for everyone. The fix is one listener on every connection as it's made. The posting then just fails with `INTERNAL`,
+and the same key posts on the next try. The test ends the database session while a posting has its balances locked.
+
+One more trap: without the fix, that database test still counted as passed. Vitest reported the crash separately as an
+unhandled error and exited with code 1. So there's a plain unit test as well, and I read the exit code, not only the count.

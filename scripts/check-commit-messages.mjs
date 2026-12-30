@@ -52,6 +52,15 @@ function firstMatch(patterns, text) {
 const patterns = loadPatterns();
 const problems = [];
 
+// No exclamation marks in commit messages from here on. History that's already pushed isn't rewritten,
+// so the one older commit with an exclamation mark, inside a line of code, stays as it is.
+const NO_EXCLAMATION_AFTER = 'd93027fccddad74db725ea1e055f674d37e312a4';
+const checkedForExclamation = new Set(
+  git(['rev-list', `${NO_EXCLAMATION_AFTER}..HEAD`])
+    .split('\n')
+    .filter(Boolean),
+);
+
 // Every commit reachable from HEAD. Fields are split by a unit separator, commits by a record separator.
 const log = git(['log', '--format=%H%x1f%ae%x1f%B%x1e', 'HEAD']);
 const commits = log
@@ -65,6 +74,8 @@ for (const record of commits) {
   if (email !== AUTHOR_EMAIL)
     problems.push(`commit ${short}: author email is not the project's noreply address`);
   if (TRAILER.test(message)) problems.push(`commit ${short}: has a Co-Authored-By line`);
+  if (checkedForExclamation.has(hash) && message.includes('!'))
+    problems.push(`commit ${short}: has an exclamation mark in its message`);
   const blocked = firstMatch(patterns, message);
   if (blocked) problems.push(`commit ${short}: blocked pattern number ${blocked}`);
 }
