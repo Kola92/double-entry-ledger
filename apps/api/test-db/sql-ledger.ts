@@ -35,10 +35,15 @@ export class SqlLedger {
   }
 
   /** Inserts the entry row only, inside whatever transaction is open. */
-  async entry(bookId: string, kind: string, reversesEntryId: string | null = null): Promise<string> {
+  async entry(
+    bookId: string,
+    kind: string,
+    reversesEntryId: string | null = null,
+    holdId: string | null = null,
+  ): Promise<string> {
     const { rows } = await this.db.query<{ id: string }>(
-      'INSERT INTO ledger.journal_entries (book_id, kind, reverses_entry_id) VALUES ($1, $2, $3) RETURNING id',
-      [bookId, kind, reversesEntryId],
+      'INSERT INTO ledger.journal_entries (book_id, kind, reverses_entry_id, hold_id) VALUES ($1, $2, $3, $4) RETURNING id',
+      [bookId, kind, reversesEntryId, holdId],
     );
     return rows[0]!.id;
   }
@@ -127,7 +132,7 @@ export class SqlLedger {
         holdId,
         amount.toString(),
       ]);
-      const entryId = await this.entry(bookId, 'capture');
+      const entryId = await this.entry(bookId, 'capture', null, holdId);
       await this.line(bookId, entryId, { accountId: hold.payer, side: 'debit', amount });
       await this.line(bookId, entryId, { accountId: hold.receiver, side: 'credit', amount });
       return entryId;

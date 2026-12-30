@@ -110,6 +110,23 @@ END
 $fn$;
 GRANT EXECUTE ON FUNCTION pg_temp.transfer(text, text, bigint) TO ledger_app;
 
+-- A helper that writes a hold's capture entry: the payer debited, the receiver credited, naming the hold.
+CREATE FUNCTION pg_temp.capture_entry(hold_name text, amount bigint) RETURNS uuid LANGUAGE plpgsql AS $fn$
+DECLARE
+  entry uuid;
+  h ledger.holds%ROWTYPE;
+BEGIN
+  SELECT * INTO h FROM ledger.holds WHERE id = pg_temp.id(hold_name);
+  INSERT INTO ledger.journal_entries (book_id, kind, hold_id)
+  VALUES (pg_temp.id('book'), 'capture', h.id) RETURNING id INTO entry;
+  INSERT INTO ledger.postings (book_id, entry_id, account_id, direction, amount_minor)
+  VALUES (pg_temp.id('book'), entry, h.payer_account_id, 'debit', amount),
+         (pg_temp.id('book'), entry, h.receiver_account_id, 'credit', amount);
+  RETURN entry;
+END
+$fn$;
+GRANT EXECUTE ON FUNCTION pg_temp.capture_entry(text, bigint) TO ledger_app;
+
 SELECT pg_temp.deposit('ada', 10000);
 SET CONSTRAINTS ALL IMMEDIATE;
 SET CONSTRAINTS ALL DEFERRED;
@@ -173,7 +190,7 @@ SELECT pg_temp.attempt(18, 'Move a captured hold back to active', 'LG004', 'cann
                 RETURNING id)
      INSERT INTO pg_temp.ids SELECT 'hold', id FROM h;
      UPDATE ledger.holds SET state = 'captured', captured_minor = 5000 WHERE id = pg_temp.id('hold');
-     SELECT pg_temp.transfer('ada', 'hotel', 5000)$s$);
+     SELECT pg_temp.capture_entry('hold', 5000)$s$);
 SELECT pg_temp.attempt(19, 'Change a hold''s amount, as the owner', 'LG005', 'only its state and captured amount',
   $b$UPDATE ledger.holds SET amount_minor = 1 WHERE id = pg_temp.id('hold')$b$,
   $s$WITH h AS (INSERT INTO ledger.holds (book_id, payer_account_id, receiver_account_id, amount_minor, expires_at)
@@ -248,7 +265,7 @@ SELECT pg_temp.attempt(29, 'Allowed: capture the whole balance, hold first', 'LG
                 RETURNING id)
      INSERT INTO pg_temp.ids SELECT 'full_hold', id FROM h;
      UPDATE ledger.holds SET state = 'captured', captured_minor = 10000 WHERE id = pg_temp.id('full_hold');
-     SELECT pg_temp.transfer('ada', 'hotel', 10000)$b$);
+     SELECT pg_temp.capture_entry('full_hold', 10000)$b$);
 SELECT pg_temp.attempt(30, 'Allowed: clean up an expired book with everything in it', 'LGOK0', 'no error',
   $b$DO $x$ BEGIN
        IF ledger.delete_expired_books() <> 1 THEN RAISE EXCEPTION 'expected one book removed'; END IF;
@@ -261,6 +278,23 @@ SELECT pg_temp.attempt(30, 'Allowed: clean up an expired book with everything in
        END IF;
      END $x$$b$,
   $s$UPDATE ledger.books SET expires_at = now() - interval '1 second' WHERE id = pg_temp.id('book')$s$);
+
+-- Migration 0002: a capture must match its hold, and a reversal must mirror its original.
+SELECT pg_temp.attempt(33, 'Mark a hold captured with no entry', 'LG009', 'and its capture entry do not match',
+  $b$UPDATE ledger.holds SET state = 'captured', captured_minor = 5000 WHERE id = pg_temp.id('hold')$b$,
+  $s$WITH h AS (INSERT INTO ledger.holds (book_id, payer_account_id, receiver_account_id, amount_minor, expires_at)
+                VALUES (pg_temp.id('book'), pg_temp.id('ada'), pg_temp.id('hotel'), 5000, now() + interval '1 hour')
+                RETURNING id)
+     INSERT INTO pg_temp.ids SELECT 'hold', id FROM h$s$);
+-- Bola received the NGN 10, so taking 7 kobo back from Bola can't fail as an overdraft. Only the mirror
+-- check can refuse it.
+SELECT pg_temp.attempt(34, 'Reverse NGN 10 with 7 kobo', 'LG010', 'does not mirror',
+  $b$WITH e AS (INSERT INTO ledger.journal_entries (book_id, kind, reverses_entry_id)
+                VALUES (pg_temp.id('book'), 'reversal', pg_temp.id('original')) RETURNING id)
+     INSERT INTO ledger.postings (book_id, entry_id, account_id, direction, amount_minor)
+     SELECT pg_temp.id('book'), id, pg_temp.id('bola'), 'debit'::ledger.side, 7 FROM e
+     UNION ALL SELECT pg_temp.id('book'), id, pg_temp.id('ada'), 'credit'::ledger.side, 7 FROM e$b$,
+  $s$INSERT INTO pg_temp.ids VALUES ('original', pg_temp.transfer('ada', 'bola', 1000))$s$);
 
 -- The roles as Neon made them.
 INSERT INTO results VALUES (31, 'ledger_app has no login', 'false',

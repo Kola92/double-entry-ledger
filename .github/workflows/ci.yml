@@ -55,7 +55,7 @@ jobs:
         run: |
           npm run -s migrate -w @ledger/api | tee first.txt
           npm run -s migrate -w @ledger/api | tee second.txt
-          grep -qx 'applied: 0001_ledger_schema.sql' first.txt
+          grep -qx 'applied: 0001_ledger_schema.sql, 0002_capture_and_reversal_checks.sql' first.txt
           grep -qx 'applied: none' second.txt
       # Keep this before test:db. Roles belong to the whole server, and the database tests give the shared
       # ledger_app role a login, so after them the script's "ledger_app has no login" check would fail.

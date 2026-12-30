@@ -25,7 +25,10 @@ describe('the migration runner', () => {
     const { rows } = await db.owner.query<{ name: string; checksum: string }>(
       'SELECT name, checksum FROM public.schema_migrations ORDER BY name',
     );
-    expect(rows.map((row) => row.name)).toEqual(['0001_ledger_schema.sql']);
+    expect(rows.map((row) => row.name)).toEqual([
+      '0001_ledger_schema.sql',
+      '0002_capture_and_reversal_checks.sql',
+    ]);
     expect(rows[0]?.checksum).toMatch(/^[0-9a-f]{64}$/);
     const who = await db.owner.query<{ superuser: string }>(
       "SELECT current_setting('is_superuser') AS superuser",
@@ -35,11 +38,14 @@ describe('the migration runner', () => {
 
   it('does nothing the second time', async () => {
     const result = await migrate(db.owner, MIGRATIONS);
-    expect(result).toEqual({ applied: [], alreadyApplied: ['0001_ledger_schema.sql'] });
+    expect(result).toEqual({
+      applied: [],
+      alreadyApplied: ['0001_ledger_schema.sql', '0002_capture_and_reversal_checks.sql'],
+    });
   });
 
   it('lets two runs at once queue on the lock, so only one applies a new file', async () => {
-    await writeFile(join(copy, '0002_note.sql'), "COMMENT ON SCHEMA ledger IS 'two at once';\n");
+    await writeFile(join(copy, '0098_note.sql'), "COMMENT ON SCHEMA ledger IS 'two at once';\n");
     const ownerTwo = new Client({
       host: db.owner.host,
       port: db.owner.port,
@@ -49,7 +55,7 @@ describe('the migration runner', () => {
     await ownerTwo.connect();
     try {
       const [a, b] = await Promise.all([migrate(db.owner, copy), migrate(ownerTwo, copy)]);
-      expect([...a.applied, ...b.applied]).toEqual(['0002_note.sql']);
+      expect([...a.applied, ...b.applied]).toEqual(['0098_note.sql']);
     } finally {
       await ownerTwo.end();
     }
@@ -58,7 +64,7 @@ describe('the migration runner', () => {
   it('refuses to run when an applied file has changed, and applies nothing', async () => {
     const file = join(copy, '0001_ledger_schema.sql');
     await writeFile(file, `${await readFile(file, 'utf8')}\n-- an edit after the fact\n`);
-    await writeFile(join(copy, '0003_later.sql'), 'CREATE TABLE ledger.never_made (id int);\n');
+    await writeFile(join(copy, '0099_later.sql'), 'CREATE TABLE ledger.never_made (id int);\n');
     await expect(migrate(db.owner, copy)).rejects.toThrow(
       'migration 0001_ledger_schema.sql has changed since it was applied (checksum differs)',
     );
@@ -68,7 +74,7 @@ describe('the migration runner', () => {
 
   it('refuses to run when an applied file is missing', async () => {
     await expect(migrate(db.owner, MIGRATIONS)).rejects.toThrow(
-      'migration 0002_note.sql was applied but its file is missing',
+      'migration 0098_note.sql was applied but its file is missing',
     );
   });
 });

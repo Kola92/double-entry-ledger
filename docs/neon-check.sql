@@ -396,6 +396,176 @@ GRANT UPDATE (state, captured_minor) ON ledger.holds TO ledger_app;
 GRANT INSERT (book_id, key, request_hash, response) ON ledger.idempotency_keys TO ledger_app;
 GRANT UPDATE (response) ON ledger.idempotency_keys TO ledger_app;
 
+-- ===== 0002_capture_and_reversal_checks.sql =====
+-- Two gaps closed (ADR-005). Without them the books still add up, but they can tell a false story:
+--
+--   A hold could be marked captured with no entry, so it said money moved when none did.
+--   A reversal only had to balance, so NGN 10 could be "reversed" with 7 kobo from another wallet.
+--
+-- New error codes:
+--   LG009  a captured hold and its capture entry don't match (checked at commit)
+--   LG010  a reversal's lines aren't the original's lines with the sides swapped (checked at commit)
+
+-- A capture entry names the hold it captures. Nothing else may name a hold, and a hold is captured at most once.
+ALTER TABLE ledger.journal_entries
+  ADD COLUMN hold_id uuid,
+  ADD CONSTRAINT journal_entries_hold_same_book FOREIGN KEY (book_id, hold_id) REFERENCES ledger.holds (book_id, id),
+  ADD CONSTRAINT journal_entries_captured_once UNIQUE (hold_id),
+  ADD CONSTRAINT journal_entries_capture_names_hold CHECK ((kind = 'capture') = (hold_id IS NOT NULL));
+GRANT INSERT (hold_id) ON ledger.journal_entries TO ledger_app;
+
+-- Each book has one cash at bank account. The posting code picks it by book, so a second would be ambiguous.
+CREATE UNIQUE INDEX accounts_one_cash_at_bank ON ledger.accounts (book_id) WHERE type = 'cash_at_bank';
+
+-- At commit: a captured hold has exactly one entry, with exactly two lines, the payer debited and the receiver
+-- credited, each for the captured amount. An entry that names a hold needs that hold to be captured.
+--
+-- It fires on all three tables. On the hold, so a hold can't be marked captured with no entry. On the entry, so
+-- an entry can't name a hold that's still active or was released. On the lines, so the app can't run the check
+-- early with SET CONSTRAINTS ALL IMMEDIATE and then slip in more lines afterwards.
+CREATE FUNCTION ledger.check_capture() RETURNS trigger
+  LANGUAGE plpgsql SET search_path = ''
+AS $fn$
+DECLARE
+  target uuid;
+  hold ledger.holds%ROWTYPE;
+  entry uuid;
+  line_count bigint;
+  payer_lines bigint;
+  receiver_lines bigint;
+BEGIN
+  IF TG_TABLE_NAME = 'holds' THEN
+    target := NEW.id;
+  ELSIF TG_TABLE_NAME = 'journal_entries' THEN
+    target := NEW.hold_id;
+  ELSE
+    SELECT hold_id INTO target FROM ledger.journal_entries WHERE id = NEW.entry_id;
+  END IF;
+  IF target IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT * INTO hold FROM ledger.holds WHERE id = target;
+  SELECT id INTO entry FROM ledger.journal_entries WHERE hold_id = target;
+  -- Released, expired or still active, with no entry: nothing to check.
+  IF hold.state <> 'captured' AND entry IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT count(*),
+         count(*) FILTER (WHERE account_id = hold.payer_account_id AND direction = 'debit'
+                            AND amount_minor = hold.captured_minor),
+         count(*) FILTER (WHERE account_id = hold.receiver_account_id AND direction = 'credit'
+                            AND amount_minor = hold.captured_minor)
+    INTO line_count, payer_lines, receiver_lines
+    FROM ledger.postings
+   WHERE entry_id = entry;
+
+  -- One line each, counted separately, so two payer lines can't stand in for a payer and a receiver line.
+  IF hold.state <> 'captured' OR entry IS NULL OR line_count <> 2 OR payer_lines <> 1 OR receiver_lines <> 1 THEN
+    RAISE EXCEPTION 'hold % (%) and its capture entry do not match: % line(s), % from the payer, % to the receiver',
+      target, hold.state, line_count, payer_lines, receiver_lines
+      USING ERRCODE = 'LG009';
+  END IF;
+  RETURN NULL;
+END
+$fn$;
+CREATE CONSTRAINT TRIGGER holds_capture_matches
+  AFTER UPDATE ON ledger.holds
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION ledger.check_capture();
+CREATE CONSTRAINT TRIGGER journal_entries_capture_matches
+  AFTER INSERT ON ledger.journal_entries
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION ledger.check_capture();
+CREATE CONSTRAINT TRIGGER postings_capture_matches
+  AFTER INSERT ON ledger.postings
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION ledger.check_capture();
+
+-- At commit: a reversal's lines are exactly the original's lines with the sides swapped, compared as two
+-- lists of (account, side, amount, how many times). It fires for a new reversal, for a line added to a
+-- reversal, and for a line added to an original that already has a reversal. The last case matters when the
+-- original and its reversal are made in one transaction: a line added to the original afterwards would
+-- otherwise go unchecked.
+CREATE FUNCTION ledger.check_reversal_mirrors() RETURNS trigger
+  LANGUAGE plpgsql SET search_path = ''
+AS $fn$
+DECLARE
+  touched uuid;
+  pair record;
+BEGIN
+  IF TG_TABLE_NAME = 'journal_entries' THEN
+    touched := NEW.id;
+  ELSE
+    touched := NEW.entry_id;
+  END IF;
+
+  -- The touched entry if it's a reversal, and the reversal of the touched entry if it has one.
+  FOR pair IN
+    SELECT id AS reversal, reverses_entry_id AS original
+      FROM ledger.journal_entries
+     WHERE (id = touched AND reverses_entry_id IS NOT NULL) OR reverses_entry_id = touched
+  LOOP
+    IF EXISTS (
+      SELECT 1
+        FROM (SELECT account_id, direction = 'debit' AS is_debit, amount_minor, count(*) AS n
+                FROM ledger.postings WHERE entry_id = pair.reversal
+               GROUP BY 1, 2, 3) AS mirror
+        FULL JOIN
+             (SELECT account_id, direction = 'credit' AS is_debit, amount_minor, count(*) AS n
+                FROM ledger.postings WHERE entry_id = pair.original
+               GROUP BY 1, 2, 3) AS original
+       USING (account_id, is_debit, amount_minor, n)
+       WHERE mirror IS NULL OR original IS NULL
+    ) THEN
+      RAISE EXCEPTION 'reversal % does not mirror entry %: its lines must be the same lines with the sides swapped',
+        pair.reversal, pair.original
+        USING ERRCODE = 'LG010';
+    END IF;
+  END LOOP;
+  RETURN NULL;
+END
+$fn$;
+CREATE CONSTRAINT TRIGGER journal_entries_reversal_mirrors
+  AFTER INSERT ON ledger.journal_entries
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION ledger.check_reversal_mirrors();
+CREATE CONSTRAINT TRIGGER postings_reversal_mirrors
+  AFTER INSERT ON ledger.postings
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION ledger.check_reversal_mirrors();
+
+-- Postgres lets every role run a new function. These two only ever run as triggers.
+REVOKE EXECUTE ON FUNCTION ledger.check_capture(), ledger.check_reversal_mirrors() FROM PUBLIC;
+
+-- The same cleanup as 0001, with one change: entries now point at holds, so entries are deleted before holds.
+-- In the old order, a book with a captured hold failed with 23503, and createBook only logs a failed cleanup,
+-- so expired books would have piled up unnoticed. CREATE OR REPLACE keeps the function's grants as they were.
+CREATE OR REPLACE FUNCTION ledger.delete_expired_books(max_books integer DEFAULT 50) RETURNS integer
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $fn$
+DECLARE
+  doomed uuid[];
+BEGIN
+  SELECT coalesce(array_agg(id), '{}') INTO doomed
+    FROM (SELECT id FROM ledger.books
+           WHERE expires_at <= clock_timestamp()
+           ORDER BY expires_at
+           LIMIT greatest(max_books, 0)
+             FOR UPDATE SKIP LOCKED) AS expired;
+
+  DELETE FROM ledger.idempotency_keys WHERE book_id = ANY (doomed);
+  DELETE FROM ledger.postings WHERE book_id = ANY (doomed);
+  DELETE FROM ledger.journal_entries WHERE book_id = ANY (doomed);
+  DELETE FROM ledger.holds WHERE book_id = ANY (doomed);
+  DELETE FROM ledger.account_balances WHERE book_id = ANY (doomed);
+  DELETE FROM ledger.accounts WHERE book_id = ANY (doomed);
+  DELETE FROM ledger.books WHERE id = ANY (doomed);
+  RETURN cardinality(doomed);
+END
+$fn$;
+
 -- ---------------------------------------------------------------------------------------------------
 -- The checks. Everything below runs inside the same transaction as the schema above, and the last line
 -- rolls it all back.
@@ -508,6 +678,23 @@ END
 $fn$;
 GRANT EXECUTE ON FUNCTION pg_temp.transfer(text, text, bigint) TO ledger_app;
 
+-- A helper that writes a hold's capture entry: the payer debited, the receiver credited, naming the hold.
+CREATE FUNCTION pg_temp.capture_entry(hold_name text, amount bigint) RETURNS uuid LANGUAGE plpgsql AS $fn$
+DECLARE
+  entry uuid;
+  h ledger.holds%ROWTYPE;
+BEGIN
+  SELECT * INTO h FROM ledger.holds WHERE id = pg_temp.id(hold_name);
+  INSERT INTO ledger.journal_entries (book_id, kind, hold_id)
+  VALUES (pg_temp.id('book'), 'capture', h.id) RETURNING id INTO entry;
+  INSERT INTO ledger.postings (book_id, entry_id, account_id, direction, amount_minor)
+  VALUES (pg_temp.id('book'), entry, h.payer_account_id, 'debit', amount),
+         (pg_temp.id('book'), entry, h.receiver_account_id, 'credit', amount);
+  RETURN entry;
+END
+$fn$;
+GRANT EXECUTE ON FUNCTION pg_temp.capture_entry(text, bigint) TO ledger_app;
+
 SELECT pg_temp.deposit('ada', 10000);
 SET CONSTRAINTS ALL IMMEDIATE;
 SET CONSTRAINTS ALL DEFERRED;
@@ -571,7 +758,7 @@ SELECT pg_temp.attempt(18, 'Move a captured hold back to active', 'LG004', 'cann
                 RETURNING id)
      INSERT INTO pg_temp.ids SELECT 'hold', id FROM h;
      UPDATE ledger.holds SET state = 'captured', captured_minor = 5000 WHERE id = pg_temp.id('hold');
-     SELECT pg_temp.transfer('ada', 'hotel', 5000)$s$);
+     SELECT pg_temp.capture_entry('hold', 5000)$s$);
 SELECT pg_temp.attempt(19, 'Change a hold''s amount, as the owner', 'LG005', 'only its state and captured amount',
   $b$UPDATE ledger.holds SET amount_minor = 1 WHERE id = pg_temp.id('hold')$b$,
   $s$WITH h AS (INSERT INTO ledger.holds (book_id, payer_account_id, receiver_account_id, amount_minor, expires_at)
@@ -646,7 +833,7 @@ SELECT pg_temp.attempt(29, 'Allowed: capture the whole balance, hold first', 'LG
                 RETURNING id)
      INSERT INTO pg_temp.ids SELECT 'full_hold', id FROM h;
      UPDATE ledger.holds SET state = 'captured', captured_minor = 10000 WHERE id = pg_temp.id('full_hold');
-     SELECT pg_temp.transfer('ada', 'hotel', 10000)$b$);
+     SELECT pg_temp.capture_entry('full_hold', 10000)$b$);
 SELECT pg_temp.attempt(30, 'Allowed: clean up an expired book with everything in it', 'LGOK0', 'no error',
   $b$DO $x$ BEGIN
        IF ledger.delete_expired_books() <> 1 THEN RAISE EXCEPTION 'expected one book removed'; END IF;
@@ -659,6 +846,23 @@ SELECT pg_temp.attempt(30, 'Allowed: clean up an expired book with everything in
        END IF;
      END $x$$b$,
   $s$UPDATE ledger.books SET expires_at = now() - interval '1 second' WHERE id = pg_temp.id('book')$s$);
+
+-- Migration 0002: a capture must match its hold, and a reversal must mirror its original.
+SELECT pg_temp.attempt(33, 'Mark a hold captured with no entry', 'LG009', 'and its capture entry do not match',
+  $b$UPDATE ledger.holds SET state = 'captured', captured_minor = 5000 WHERE id = pg_temp.id('hold')$b$,
+  $s$WITH h AS (INSERT INTO ledger.holds (book_id, payer_account_id, receiver_account_id, amount_minor, expires_at)
+                VALUES (pg_temp.id('book'), pg_temp.id('ada'), pg_temp.id('hotel'), 5000, now() + interval '1 hour')
+                RETURNING id)
+     INSERT INTO pg_temp.ids SELECT 'hold', id FROM h$s$);
+-- Bola received the NGN 10, so taking 7 kobo back from Bola can't fail as an overdraft. Only the mirror
+-- check can refuse it.
+SELECT pg_temp.attempt(34, 'Reverse NGN 10 with 7 kobo', 'LG010', 'does not mirror',
+  $b$WITH e AS (INSERT INTO ledger.journal_entries (book_id, kind, reverses_entry_id)
+                VALUES (pg_temp.id('book'), 'reversal', pg_temp.id('original')) RETURNING id)
+     INSERT INTO ledger.postings (book_id, entry_id, account_id, direction, amount_minor)
+     SELECT pg_temp.id('book'), id, pg_temp.id('bola'), 'debit'::ledger.side, 7 FROM e
+     UNION ALL SELECT pg_temp.id('book'), id, pg_temp.id('ada'), 'credit'::ledger.side, 7 FROM e$b$,
+  $s$INSERT INTO pg_temp.ids VALUES ('original', pg_temp.transfer('ada', 'bola', 1000))$s$);
 
 -- The roles as Neon made them.
 INSERT INTO results VALUES (31, 'ledger_app has no login', 'false',

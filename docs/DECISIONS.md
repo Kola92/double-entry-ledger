@@ -181,3 +181,25 @@ Date: 30 Dec 2026. Status: accepted.
   Each one has a test that fails when it's removed.
 
 The statement and reconciliation tables wait for step 6, when they're first used.
+
+## ADR-005: A capture names its hold, and a reversal mirrors its original
+
+Date: 30 Dec 2026. Status: accepted.
+
+**Decision.** Migration `0002` adds three rules the database checks at commit, and one index:
+
+1. **A capture entry names its hold** (`journal_entries.hold_id`), and no other kind of entry names one. A hold is captured
+   once.
+2. **A captured hold has exactly one entry with two lines:** the payer debited and the receiver credited, each for the
+   captured amount. An entry naming a hold that isn't captured is refused (`LG009`).
+3. **A reversal's lines are the original's lines with the sides swapped,** compared as a list of account, side, amount and
+   count (`LG010`).
+4. **One cash at bank per book,** as a unique partial index.
+
+- **Solves:** before this, the app could mark a hold captured without moving any money, or "reverse" a NGN 10 transfer with
+  7 kobo. The books still balanced, but they told a false story, and history can't be edited afterwards.
+- **Traded away:** three more checks at commit, and one more column on entries.
+- **Breaks if it changes:** the checks fire on entries, lines and holds. Drop the one on lines, and the app could run the
+  checks early with `SET CONSTRAINTS ALL IMMEDIATE`, then add lines after them. Each check has a test that fails without it.
+
+The cleanup function is replaced in the same migration: entries now point at holds, so entries are deleted first.
