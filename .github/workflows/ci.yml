@@ -32,7 +32,9 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DATABASE_URL: postgres://postgres@localhost:5432/ledger_test
+      # The owner role, made by the first step below. Not the superuser: a superuser ignores every
+      # permission, so a missing grant would never show.
+      DATABASE_URL: postgres://ledger_owner@localhost:5432/ledger_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -41,10 +43,25 @@ jobs:
           cache: npm
       - run: node -v && npm -v
       - run: npm ci
+      - name: Create the owner role
+        run: node scripts/ci-db-owner.mjs
+        env:
+          ADMIN_DATABASE_URL: postgres://postgres@localhost:5432/ledger_test
       - run: npm run format:check
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run build
+      - name: Migrate twice (the second run must apply nothing)
+        run: |
+          npm run -s migrate -w @ledger/api | tee first.txt
+          npm run -s migrate -w @ledger/api | tee second.txt
+          grep -qx 'applied: 0001_ledger_schema.sql' first.txt
+          grep -qx 'applied: none' second.txt
+      - name: The Neon check script matches the migrations, and passes here
+        run: |
+          node scripts/build-neon-check.mjs
+          git diff --exit-code docs/neon-check.sql
+          node scripts/run-neon-check.mjs
       - run: npm run test:json
       - run: npm run test:db:json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
