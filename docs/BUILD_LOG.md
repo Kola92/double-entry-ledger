@@ -106,8 +106,9 @@ before the row's own `CHECK` ran. The test that runs the same movements through 
 now checks the amount first.
 
 **What I proved.** I broke the schema 30 ways, one at a time, on a throwaway database each time, and checked that a test
-failed for each one: the 8 from the plan, and 22 more, one for every other rule. Two survived at first, and each led to a
-new test.
+failed for each one: the 8 from the plan, and 22 more for other rules. Two survived at first, and each led to a new test.
+That wasn't every rule: three more had no test until step 4, the hold expiry check, the token format check and
+`SKIP LOCKED` in the cleanup.
 
 **Not in this step.** The posting code, the locks and the race test (step 4). The statement and reconciliation tables
 (step 6).

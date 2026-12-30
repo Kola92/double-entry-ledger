@@ -17,14 +17,14 @@ exists today, and grows with each step.
 
 Parts marked planned arrive with their step.
 
-| Part     | Choice                                                                                   |
-| -------- | ---------------------------------------------------------------------------------------- |
-| API      | NestJS on Node, TypeScript. Hosting on Render: planned (step 7)                          |
-| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon: being set up (step 3)     |
-| Rules    | `packages/domain`, pure functions with no database                                       |
-| Web      | Vue 3 and Vite. Vue Router and Pinia: planned (step 9). Static hosting: planned (step 7) |
-| Tests    | Vitest everywhere                                                                        |
-| CI       | GitHub Actions on Linux and Windows                                                      |
+| Part     | Choice                                                                                                               |
+| -------- | -------------------------------------------------------------------------------------------------------------------- |
+| API      | NestJS on Node, TypeScript. Hosting on Render: planned (step 7)                                                      |
+| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon (Frankfurt). Schema checked there, installed in step 7 |
+| Rules    | `packages/domain`, pure functions with no database                                                                   |
+| Web      | Vue 3 and Vite. Vue Router and Pinia: planned (step 9). Static hosting: planned (step 7)                             |
+| Tests    | Vitest everywhere                                                                                                    |
+| CI       | GitHub Actions on Linux and Windows                                                                                  |
 
 Why each choice was made, and what it costs, is in [docs/DECISIONS.md](docs/DECISIONS.md).
 

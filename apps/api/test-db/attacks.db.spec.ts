@@ -447,6 +447,35 @@ describe('reversals', () => {
   });
 });
 
+describe('format and time checks', () => {
+  it('refuses a token hash that is not 64 lowercase hex characters', async () => {
+    for (const bad of ['abc', 'A'.repeat(64), `${'a'.repeat(63)}g`, 'a'.repeat(65)]) {
+      await expectRefused(db.app.query('INSERT INTO ledger.books (token_hash) VALUES ($1)', [bad]), '23514', {
+        constraint: 'books_token_hash_check',
+      });
+    }
+  });
+
+  it('refuses a hold that expires at or before the moment it is made', async () => {
+    const ada = await funded(10_000n);
+    const hotel = await funded(0n);
+    const insert = (expiresAt: string) =>
+      inTransaction(db.app, () =>
+        db.app.query(
+          `INSERT INTO ledger.holds (book_id, payer_account_id, receiver_account_id, amount_minor, expires_at)
+           VALUES ($1, $2, $3, 100, ${expiresAt})`,
+          [book, ada, hotel],
+        ),
+      );
+    // created_at is now(), the start of the transaction, so now() itself is the boundary.
+    await expectRefused(insert('now()'), '23514', { constraint: 'holds_expire_after_created' });
+    await expectRefused(insert("now() - interval '1 hour'"), '23514', {
+      constraint: 'holds_expire_after_created',
+    });
+    expect((await sql.balance(ada)).held).toBe(0n);
+  });
+});
+
 describe('idempotency keys', () => {
   it('saves a response once, and never changes it or the request', async () => {
     const hash = tokenHash();
@@ -483,6 +512,36 @@ describe('idempotency keys', () => {
 });
 
 describe('cleanup', () => {
+  it('skips an expired book that another transaction is using, without waiting for it', async () => {
+    // A posting claims its idempotency key first. The key's foreign key locks the book row, so a
+    // cleanup running at the same time skips that book instead of waiting on it or deadlocking.
+    const busy = await sql.book();
+    await db.owner.query("UPDATE ledger.books SET expires_at = now() - interval '1 second' WHERE id = $1", [
+      busy,
+    ]);
+    const posting = await db.connectApp();
+    await posting.query('BEGIN');
+    await posting.query(
+      'INSERT INTO ledger.idempotency_keys (book_id, key, request_hash) VALUES ($1, $2, $3)',
+      [busy, 'k-busy', tokenHash()],
+    );
+    try {
+      // Without SKIP LOCKED this would wait for the posting, and the timeout would fail it.
+      await db.app.query("SET statement_timeout = '2s'");
+      const { rows } = await db.app.query<{ removed: number }>(
+        'SELECT ledger.delete_expired_books() AS removed',
+      );
+      expect(rows[0]?.removed).toBe(0);
+    } finally {
+      await db.app.query('RESET statement_timeout');
+      await posting.query('ROLLBACK');
+    }
+    const { rows } = await db.app.query<{ removed: number }>(
+      'SELECT ledger.delete_expired_books() AS removed',
+    );
+    expect(rows[0]?.removed).toBe(1);
+  });
+
   it('deletes nothing from a live book', async () => {
     const ada = await funded(10_000n);
     const before = await db.app.query<{ n: number }>(
