@@ -780,6 +780,30 @@ describe('a reversal must mirror its original (LG010)', () => {
     );
   });
 
+  it('refuses lines added to the original after the checks were forced to run early', async () => {
+    const ada = await funded(10_000n, 'Ada');
+    const bola = await funded(0n, 'Bola');
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        const original = await sql.entry(book, 'transfer');
+        await sql.line(book, original, { accountId: ada, side: 'debit', amount: 1_000n });
+        await sql.line(book, original, { accountId: bola, side: 'credit', amount: 1_000n });
+        const mirror = await sql.entry(book, 'reversal', original);
+        await sql.line(book, mirror, { accountId: bola, side: 'debit', amount: 1_000n });
+        await sql.line(book, mirror, { accountId: ada, side: 'credit', amount: 1_000n });
+        // Every check passes here, and none will run again at commit for what's already been checked.
+        await db.app.query('SET CONSTRAINTS ALL IMMEDIATE');
+        await db.app.query(
+          `INSERT INTO ledger.postings (book_id, entry_id, account_id, direction, amount_minor)
+           VALUES ($1, $2, $3, 'debit', 500), ($1, $2, $4, 'credit', 500)`,
+          [book, original, ada, bola],
+        );
+      }),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
   it('allows the exact mirror', async () => {
     const { ada, bola, original } = await setup();
     await sql.reverse(book, original);

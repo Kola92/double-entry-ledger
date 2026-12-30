@@ -420,9 +420,9 @@ CREATE UNIQUE INDEX accounts_one_cash_at_bank ON ledger.accounts (book_id) WHERE
 -- At commit: a captured hold has exactly one entry, with exactly two lines, the payer debited and the receiver
 -- credited, each for the captured amount. An entry that names a hold needs that hold to be captured.
 --
--- It fires on all three tables. On the hold, so a hold can't be marked captured with no entry. On the entry, so
--- an entry can't name a hold that's still active or was released. On the lines, so the app can't run the check
--- early with SET CONSTRAINTS ALL IMMEDIATE and then slip in more lines afterwards.
+-- It fires on all three tables. On the hold, so a hold can't be marked captured with no entry. On the lines, so the
+-- app can't run the check early with SET CONSTRAINTS ALL IMMEDIATE and then slip in more lines afterwards. On the
+-- entry too, though an entry with no lines is refused anyway (LG001), so the lines trigger already covers it.
 CREATE FUNCTION ledger.check_capture() RETURNS trigger
   LANGUAGE plpgsql SET search_path = ''
 AS $fn$
@@ -461,7 +461,8 @@ BEGIN
     FROM ledger.postings
    WHERE entry_id = entry;
 
-  -- One line each, counted separately, so two payer lines can't stand in for a payer and a receiver line.
+  -- One line each way. Two payer lines can't stand in for a payer and a receiver line: counted together they
+  -- would pass here, though the balance check (LG001) refuses them too.
   IF hold.state <> 'captured' OR entry IS NULL OR line_count <> 2 OR payer_lines <> 1 OR receiver_lines <> 1 THEN
     RAISE EXCEPTION 'hold % (%) and its capture entry do not match: % line(s), % from the payer, % to the receiver',
       target, hold.state, line_count, payer_lines, receiver_lines
@@ -486,8 +487,8 @@ CREATE CONSTRAINT TRIGGER postings_capture_matches
 -- At commit: a reversal's lines are exactly the original's lines with the sides swapped, compared as two
 -- lists of (account, side, amount, how many times). It fires for a new reversal, for a line added to a
 -- reversal, and for a line added to an original that already has a reversal. The last case matters when the
--- original and its reversal are made in one transaction: a line added to the original afterwards would
--- otherwise go unchecked.
+-- original and its reversal are made in one transaction and the checks are forced to run early: a line added
+-- to the original afterwards would otherwise go unchecked.
 CREATE FUNCTION ledger.check_reversal_mirrors() RETURNS trigger
   LANGUAGE plpgsql SET search_path = ''
 AS $fn$
