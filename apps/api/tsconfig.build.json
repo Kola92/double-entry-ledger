@@ -1,7 +1,9 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "rootDir": "src"
+    "rootDir": "src",
+    // The build resolves @ledger/domain to its compiled output, never to its source.
+    "customConditions": []
   },
   "include": ["src"],
   "exclude": ["src/**/*.spec.ts"]

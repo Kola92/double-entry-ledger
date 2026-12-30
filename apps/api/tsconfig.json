@@ -9,7 +9,10 @@
     // Nest reads constructor parameter types at runtime to inject providers.
     // Without this metadata, HealthController can't be given its HealthService.
     "experimentalDecorators": true,
-    "emitDecoratorMetadata": true
+    "emitDecoratorMetadata": true,
+    // Type checks and lint read @ledger/domain from its source, through the "source" export, so they
+    // work on a clean checkout before anything is built. The build config leaves this out.
+    "customConditions": ["source"]
   },
   "include": ["src", "test-db"]
 }
