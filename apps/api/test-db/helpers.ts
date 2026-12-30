@@ -21,6 +21,8 @@ export interface TestDatabase {
   app: Client;
   /** A second ledger_app connection, for tests that need two transactions at once. */
   connectApp(): Promise<Client>;
+  /** The connection string for ledger_app, for a pool. */
+  appUrl: string;
   drop(): Promise<void>;
 }
 
@@ -79,6 +81,7 @@ export async function freshDatabase(label: string, migrations = MIGRATIONS): Pro
     owner,
     app,
     connectApp,
+    appUrl: urlFor(name, 'ledger_app'),
     async drop() {
       for (const client of clients) await client.end().catch(() => undefined);
       const cleanup = await connect(databaseUrl().toString());
@@ -132,4 +135,47 @@ export async function inTransaction<T>(client: Client, body: () => Promise<T>): 
     await client.query('ROLLBACK').catch(() => undefined);
     throw error;
   }
+}
+
+/**
+ * Checks a book from scratch, as the owner: every stored balance equals the sum of its lines, the last
+ * line's balance_after equals it, held equals the active holds, and total debits equal total credits.
+ */
+export async function expectBooksBalance(owner: Client, bookId: string): Promise<void> {
+  const { rows } = await owner.query<{
+    account_id: string;
+    stored: string;
+    from_lines: string;
+    last_after: string | null;
+    held: string;
+    active_holds: string;
+  }>(
+    `SELECT b.account_id,
+            b.posted_minor::text AS stored,
+            coalesce(sum(CASE WHEN p.direction = a.normal_side THEN p.amount_minor ELSE -p.amount_minor END), 0)::text AS from_lines,
+            (SELECT balance_after_minor::text FROM ledger.postings WHERE account_id = b.account_id ORDER BY id DESC LIMIT 1) AS last_after,
+            b.held_minor::text AS held,
+            (SELECT coalesce(sum(amount_minor), 0)::text FROM ledger.holds WHERE payer_account_id = b.account_id AND state = 'active') AS active_holds
+       FROM ledger.account_balances b
+       JOIN ledger.accounts a ON a.id = b.account_id
+       LEFT JOIN ledger.postings p ON p.account_id = b.account_id
+      WHERE b.book_id = $1
+      GROUP BY b.account_id, b.posted_minor, b.held_minor`,
+    [bookId],
+  );
+  for (const row of rows) {
+    expect({ account: row.account_id, stored: row.stored, held: row.held }).toEqual({
+      account: row.account_id,
+      stored: row.from_lines,
+      held: row.active_holds,
+    });
+    if (row.last_after !== null) expect(row.last_after).toBe(row.stored);
+  }
+  const totals = await owner.query<{ debits: string; credits: string }>(
+    `SELECT coalesce(sum(amount_minor) FILTER (WHERE direction = 'debit'), 0)::text AS debits,
+            coalesce(sum(amount_minor) FILTER (WHERE direction = 'credit'), 0)::text AS credits
+       FROM ledger.postings WHERE book_id = $1`,
+    [bookId],
+  );
+  expect(totals.rows[0]?.debits).toBe(totals.rows[0]?.credits);
 }

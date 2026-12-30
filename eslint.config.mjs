@@ -52,6 +52,21 @@ export default tseslint.config(
     },
   },
   {
+    // The posting code handles money read from Postgres, which pg returns as strings. It becomes BigInt,
+    // never a number.
+    files: ['apps/api/src/ledger/**/*.ts'],
+    ignores: ['apps/api/src/ledger/**/*.spec.ts'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        { name: 'Number', message: 'Money is bigint kobo. Use BigInt on the string pg returns.' },
+        { name: 'parseInt', message: 'Money is bigint kobo. Use BigInt on the string pg returns.' },
+        { name: 'parseFloat', message: 'Money is bigint kobo. Use BigInt on the string pg returns.' },
+      ],
+      'no-restricted-properties': ['error', { object: 'Number', message: 'Money is bigint kobo.' }],
+    },
+  },
+  {
     // Plain JavaScript files (configs, scripts) aren't in a tsconfig, so typed rules are off for them.
     files: ['**/*.mjs', '**/*.js'],
     ...tseslint.configs.disableTypeChecked,
