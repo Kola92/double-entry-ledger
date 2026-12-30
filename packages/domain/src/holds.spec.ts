@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { available } from './accounts.js';
 import { cash, find, wallet } from './test-fixtures.js';
 import { captureHold, expireIfDue, heldAt, isActive, placeHold, releaseHold, type Hold } from './holds.js';
+import { MAX_AMOUNT_KOBO } from './money.js';
 
 const NOW = 1_800_000_000_000;
 const LATER = NOW + 60_000;
@@ -137,5 +138,56 @@ describe('releaseHold', () => {
       ok: false,
       code: 'HOLD_NOT_ACTIVE',
     });
+  });
+});
+
+describe('guards on holds', () => {
+  const place = (amount: bigint, expiresAt: number = LATER) =>
+    placeHold(
+      { id: 'h9', payer: wallet('ada', 1_000_000n), receiver: wallet('hotel'), amount, expiresAt },
+      NOW,
+    );
+
+  it('refuses a hold of 0, a negative hold, and the cap plus 1', () => {
+    expect(place(0n)).toEqual({ ok: false, code: 'INVALID_AMOUNT' });
+    expect(place(-1n)).toEqual({ ok: false, code: 'INVALID_AMOUNT' });
+    expect(place(MAX_AMOUNT_KOBO + 1n)).toEqual({ ok: false, code: 'AMOUNT_TOO_LARGE' });
+  });
+
+  it('refuses an expiry equal to now, and one that is not a number', () => {
+    expect(() => place(100n, NOW)).toThrow('a hold must expire after it is placed');
+    expect(() => place(100n, NaN)).toThrow('a hold must expire after it is placed');
+    expect(place(100n, NOW + 1).ok).toBe(true);
+  });
+
+  it('refuses to capture 0 or a negative amount', () => {
+    const { hold, payer } = placed(1_000_000n, 500_000n);
+    expect(captureHold(hold, payer, wallet('hotel'), 0n, NOW)).toEqual({ ok: false, code: 'INVALID_AMOUNT' });
+    expect(captureHold(hold, payer, wallet('hotel'), -1n, NOW)).toEqual({
+      ok: false,
+      code: 'INVALID_AMOUNT',
+    });
+  });
+
+  it('throws when capture is given a different payer or a different receiver', () => {
+    const { hold, payer } = placed(1_000_000n, 500_000n);
+    const other = wallet('bola', 1_000_000n, 500_000n);
+    expect(() => captureHold(hold, other, wallet('hotel'), 100n, NOW)).toThrow('do not match the hold');
+    expect(() => captureHold(hold, payer, wallet('chidi'), 100n, NOW)).toThrow('do not match the hold');
+  });
+
+  it('throws when the payer holds less than the hold reserves, instead of creating money', () => {
+    // The case that found the gap: an active NGN 5,000 hold, and a payer whose held figure doesn't include it.
+    const { hold } = placed(1_000_000n, 500_000n);
+    const stale = wallet('ada', 0n, 0n);
+    expect(() => captureHold(hold, stale, wallet('hotel'), 500_000n, NOW)).toThrow('holds less than');
+    expect(() => releaseHold(hold, stale, NOW)).toThrow('holds less than');
+  });
+
+  it('throws when release is given a different payer', () => {
+    const { hold } = placed(1_000_000n, 500_000n);
+    expect(() => releaseHold(hold, wallet('bola', 1_000_000n, 500_000n), NOW)).toThrow(
+      'does not match the hold',
+    );
   });
 });

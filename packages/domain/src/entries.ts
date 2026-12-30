@@ -26,7 +26,9 @@ export function checkBalanced(lines: readonly Line[]): Result<readonly Line[]> {
   let debits = 0n;
   let credits = 0n;
   for (const line of lines) {
-    if (line.amount <= 0n) return refuse('INVALID_AMOUNT');
+    // The same 1 kobo to NGN 1 billion rule as every movement, so a line passed straight to post can't break ADR-003.
+    const checked = checkAmount(line.amount);
+    if (!checked.ok) return refuse(checked.code);
     if (line.currency !== CURRENCY) return refuse('UNBALANCED_ENTRY');
     if (line.side === 'debit') debits += line.amount;
     else credits += line.amount;
@@ -43,6 +45,11 @@ export function post(kind: EntryKind, lines: Line[], accounts: readonly Account[
   const balanced = checkBalanced(lines);
   if (!balanced.ok) return refuse(balanced.code);
 
+  // A negative held figure is a caller's mistake, and it would hide an overdraft: posted -5,000 and held -5,000
+  // still give available 0. Refuse to work with it at all.
+  for (const account of accounts) {
+    if (account.held < 0n) throw new Error(`account ${account.id} arrived with held below zero`);
+  }
   const byId = new Map(accounts.map((account) => [account.id, { ...account }]));
   for (const line of lines) {
     const account = byId.get(line.accountId);

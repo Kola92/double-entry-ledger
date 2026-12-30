@@ -19,8 +19,8 @@ Parts marked planned arrive with their step.
 
 | Part     | Choice                                                                                   |
 | -------- | ---------------------------------------------------------------------------------------- |
-| API      | NestJS on Node, TypeScript                                                               |
-| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon: planned (step 7)          |
+| API      | NestJS on Node, TypeScript. Hosting on Render: planned (step 7)                          |
+| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon: planned (step 3)          |
 | Rules    | `packages/domain`, pure functions with no database                                       |
 | Web      | Vue 3 and Vite. Vue Router and Pinia: planned (step 9). Static hosting: planned (step 7) |
 | Tests    | Vitest everywhere                                                                        |

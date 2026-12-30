@@ -154,3 +154,29 @@ describe('payout', () => {
     expect(payout(cash(), cash('c2'), 1n)).toEqual({ ok: false, code: 'WRONG_ACCOUNT_TYPE' });
   });
 });
+
+describe('guards on post', () => {
+  it('throws on a line naming an account that was not passed in', () => {
+    expect(() =>
+      post('transfer', [line('ada', 'debit', 100n), line('ghost', 'credit', 100n)], [wallet('ada', 1_000n)]),
+    ).toThrow('ghost');
+  });
+
+  it('throws when an account arrives with held below zero', () => {
+    // posted -5,000 and held -5,000 give available 0, so without this an overdraft would pass the floor check.
+    expect(() =>
+      post(
+        'transfer',
+        [line('ada', 'debit', 100n), line('bola', 'credit', 100n)],
+        [wallet('ada', 1_000n, -1n), wallet('bola')],
+      ),
+    ).toThrow('held below zero');
+  });
+
+  it('refuses a line over the cap, even when the lines balance', () => {
+    const over = MAX_AMOUNT_KOBO + 1n;
+    expect(
+      post('deposit', [line('cash', 'debit', over), line('ada', 'credit', over)], [cash(), wallet('ada')]),
+    ).toEqual({ ok: false, code: 'AMOUNT_TOO_LARGE' });
+  });
+});

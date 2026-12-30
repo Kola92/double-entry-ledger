@@ -45,7 +45,8 @@ export function placeHold(
   const { id, payer, receiver, amount, expiresAt } = input;
   if (payer.type !== 'wallet' || receiver.type !== 'wallet') return refuse('WRONG_ACCOUNT_TYPE');
   if (payer.id === receiver.id) return refuse('SAME_ACCOUNT');
-  if (expiresAt <= now) throw new Error('a hold must expire after it is placed');
+  // Written as !(a > b) so that NaN is refused too: NaN <= now is false, and such a hold would never expire.
+  if (!(expiresAt > now)) throw new Error('a hold must expire after it is placed');
   const checked = checkAmount(amount);
   if (!checked.ok) return refuse(checked.code);
   if (available(payer) < amount) return refuse('INSUFFICIENT_FUNDS');
@@ -61,6 +62,14 @@ export function placeHold(
     },
     payer: { ...payer, held: payer.held + amount },
   });
+}
+
+// The payer's held figure must already include this hold. If it doesn't, the caller passed a stale or wrong
+// balance, and releasing the hold would push held below zero, which the overdraft check can't see.
+function assertHeldCovers(payer: Account, hold: Hold): void {
+  if (payer.held < hold.amount) {
+    throw new Error(`payer ${payer.id} holds less than hold ${hold.id} reserves`);
+  }
 }
 
 export interface Captured {
@@ -87,6 +96,7 @@ export function captureHold(
   const checked = checkAmount(amount);
   if (!checked.ok) return refuse(checked.code);
   if (amount > hold.amount) return refuse('CAPTURE_TOO_LARGE');
+  assertHeldCovers(payer, hold);
 
   const released: Account = { ...payer, held: payer.held - hold.amount };
   const posting = post(
@@ -104,6 +114,8 @@ export function captureHold(
 /** Gives the whole amount back. Only an active hold can be released. */
 export function releaseHold(hold: Hold, payer: Account, now: EpochMs): Result<Placed> {
   if (!isActive(hold, now)) return refuse('HOLD_NOT_ACTIVE');
+  if (payer.id !== hold.payerId) throw new Error('release was given a payer that does not match the hold');
+  assertHeldCovers(payer, hold);
   return accept({
     hold: { ...hold, state: 'released' },
     payer: { ...payer, held: payer.held - hold.amount },
