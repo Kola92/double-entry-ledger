@@ -3,9 +3,9 @@
 A service that records money the way a bank does. Every movement is written as at least two lines that cancel
 out, history is never edited, and the books are checked against a bank statement.
 
-**Status: in progress, step 3 of 10.** The repository, the tool chain and CI are in place. The ledger's rules exist as
-tested pure functions, and the database enforces them too. No API calls touch the database yet. This README says what
-exists today, and grows with each step.
+**Status: in progress, step 4 of 10.** The ledger's rules exist as tested pure functions, the database enforces them too,
+and deposits, transfers and payouts post with row locks and safe retries. There are no HTTP routes yet. This README says
+what exists today, and grows with each step.
 
 ## What it will show
 
@@ -47,6 +47,15 @@ everything and add rows, and nothing more:
 
 **The one exception:** whole demo books are deleted 24 hours after they're made, by a single function that only
 accepts expired books. History inside a live book can't be changed.
+
+## Posting money
+
+Each deposit, transfer or payout is one transaction, in a fixed order: claim the idempotency key, check the book is live,
+lock the balance rows sorted by account id, expire overdue holds, ask the rules, write the entry, save the response, commit.
+
+- **Fifty transfers at once** from a wallet that can afford twenty: exactly twenty post.
+- **The same request twice,** with the same key, posts once and returns the same receipt.
+- **A raw database error** is reported as `INTERNAL` and logged, never dressed up as a refusal.
 
 ## Layout
 

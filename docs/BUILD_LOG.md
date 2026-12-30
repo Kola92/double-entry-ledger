@@ -112,3 +112,52 @@ That wasn't every rule: three more had no test until step 4, the hold expiry che
 
 **Not in this step.** The posting code, the locks and the race test (step 4). The statement and reconciliation tables
 (step 6).
+
+## Step 4: posting money, with locks and safe retries
+
+**What I built.** The code that posts a deposit, transfer or payout in one database transaction:
+`apps/api/src/ledger/posting.service.ts`, with a connection pool and a function that makes a demo book. There are no HTTP
+routes yet. They come in step 7.
+
+**The idea: one cashier, one ledger page.** Fifty people want to spend from Ada's wallet at once. Whoever holds the page
+finishes before the next person sees it. That's the lock: `SELECT ... FOR UPDATE` on the balance rows. Without it, all
+fifty read "NGN 20,000", and all fifty believe they can spend it.
+
+```sql
+SELECT b.account_id, a.type, b.posted_minor, b.held_minor
+  FROM ledger.account_balances b
+  JOIN ledger.accounts a ON a.id = b.account_id
+ WHERE b.book_id = $1 AND b.account_id = ANY ($2::uuid[])
+ ORDER BY b.account_id
+   FOR UPDATE OF b
+```
+
+The test fires 50 transfers of NGN 1,000 at Ada's NGN 20,000 at the same moment. Exactly 20 post, exactly 30 come back
+`INSUFFICIENT_FUNDS`, and nothing else happens. I ran it with a pool of 10 connections and a pool of 50.
+
+**A safe retry is a ticket number.** If your phone loses signal after you press Send, you press again with the same
+idempotency key. The first thing a posting does is claim that key with `INSERT ... ON CONFLICT DO NOTHING`. A copy that
+arrives while the first is still running waits there, then finds the key taken and returns the saved response. Twenty
+copies of one request post one entry and return twenty identical receipts. A refused posting rolls back with its key, so
+a retry after a top-up is judged afresh.
+
+**Panel question.** _Two transfers go in opposite directions at the same moment. What could go wrong, and what stops it?_
+Ada sends to Bola while Bola sends to Ada. If each transfer locks its sender first, the first locks Ada and waits for Bola,
+and the second locks Bola and waits for Ada. Neither can move: a deadlock. Postgres notices after a second and kills one of
+them. What stops it is locking both rows in one statement, sorted by account id. Both transfers then ask for the same row
+first, so one simply waits its turn. I tried the other way on purpose: locking the sender first deadlocked the test of 50
+opposite transfers every time I ran it.
+
+**Why the key comes before the lock.** The cleanup that deletes expired demo books locks the book row, then deletes
+everything in it. If a posting locked a balance first and then wrote its key, each would hold what the other needed. Writing
+the key first locks the book row through the key's foreign key, so the cleanup sees the book is busy and skips it. A test
+pauses a posting at exactly that point and runs the cleanup alongside it.
+
+**A raw `CHECK` error is a bug, not a refusal.** If the balance `CHECK` ever fires, a lock was missed. So it's reported as
+`INTERNAL` and logged, never as `INSUFFICIENT_FUNDS`. I broke the code both ways at once, removing the lock and hiding the
+error, to see whether anything would still notice. Three things did: the posting compares the database's balance after
+each line with the rules' answer, the books check found lines out of order, and a unit test on the error codes.
+
+**What I proved.** The brief listed 11 ways to break this step, and each one fails a test. I ran the ones that are races 5
+times each, because a race can pass by luck. I broke 12 more things of my own, one guard at a time. Eleven fail a test. One
+can't: if the check that every named account was locked is removed, the next step refuses the same posting the same way.
