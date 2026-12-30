@@ -3,12 +3,19 @@ import { describe, expect, it } from 'vitest';
 import { writeEntry } from './posting.service';
 
 // A fake connection that answers like Postgres, except that it can report a different balance after a
-// line than the rules expect.
-function fakeClient(balanceAfter: string) {
+// line, or a different held amount, than the rules expect.
+function fakeClient(balanceAfter: string, held = '0') {
   return {
     query: (sql: string) =>
       Promise.resolve({
-        rows: sql.includes('journal_entries') ? [{ id: 'e1' }] : [{ balance_after_minor: balanceAfter }],
+        rows: sql.includes('journal_entries')
+          ? [{ id: 'e1' }]
+          : sql.includes('account_balances')
+            ? [
+                { account_id: 'ada', held_minor: held },
+                { account_id: 'cash', held_minor: '0' },
+              ]
+            : [{ balance_after_minor: balanceAfter }],
       }),
   } as never;
 }
@@ -33,6 +40,12 @@ describe('writeEntry', () => {
   it('throws when the database and the rules disagree about a balance', async () => {
     await expect(writeEntry(fakeClient('901'), 'b1', posting)).rejects.toThrow(
       'account ada: the database says 901 kobo after the line, the rules say 900',
+    );
+  });
+
+  it('throws when the database and the rules disagree about the held amount', async () => {
+    await expect(writeEntry(fakeClient('900', '5'), 'b1', posting)).rejects.toThrow(
+      'account ada: the database holds 5 kobo, the rules say 0',
     );
   });
 });

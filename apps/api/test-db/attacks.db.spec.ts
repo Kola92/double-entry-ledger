@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { expectRefused, freshDatabase, inTransaction, tokenHash, type TestDatabase } from './helpers';
-import { SqlLedger } from './sql-ledger';
+import { SqlLedger, type SqlLine } from './sql-ledger';
 
 // Every attack in the step 3 list, run as ledger_app on its own connection. Each one checks the reason
 // it was refused, not only that it was. A wallet is always funded first, so a refusal can't come from
@@ -558,5 +558,268 @@ describe('cleanup', () => {
     );
     expect(after.rows[0]).toEqual(before.rows[0]);
     expect((await sql.balance(ada)).posted).toBe(10_000n);
+  });
+});
+
+// Migration 0002. Each attack stays inside the balance and closed-entry rules, so only the new check can
+// be what refuses it.
+describe('a capture must match its hold (LG009)', () => {
+  const mismatch = /and its capture entry do not match/;
+
+  /** Ada with NGN 100, Bola empty, and a NGN 50 hold from Ada to Bola. */
+  async function setup() {
+    const ada = await funded(10_000n, 'Ada');
+    const bola = await funded(0n, 'Bola');
+    const hold = await sql.placeHold(book, ada, bola, 5_000n);
+    return { ada, bola, hold };
+  }
+
+  /** A capture entry naming the hold, with these lines, in the open transaction. */
+  async function captureEntry(hold: string, lines: SqlLine[]): Promise<string> {
+    const entry = await sql.entry(book, 'capture', null, hold);
+    for (const line of lines) await sql.line(book, entry, line);
+    return entry;
+  }
+
+  const capture = (hold: string, amount: bigint) =>
+    db.app.query("UPDATE ledger.holds SET state = 'captured', captured_minor = $2 WHERE id = $1", [
+      hold,
+      amount.toString(),
+    ]);
+
+  it('refuses a hold marked captured with no entry', async () => {
+    const { hold } = await setup();
+    await expectRefused(
+      inTransaction(db.app, () => capture(hold, 5_000n)),
+      'LG009',
+      { message: mismatch },
+    );
+  });
+
+  it('refuses a capture entry while the hold is still active, or after it was released', async () => {
+    const { ada, bola, hold } = await setup();
+    const lines: SqlLine[] = [
+      { accountId: ada, side: 'debit', amount: 3_000n },
+      { accountId: bola, side: 'credit', amount: 3_000n },
+    ];
+    await expectRefused(
+      inTransaction(db.app, () => captureEntry(hold, lines)),
+      'LG009',
+      { message: mismatch },
+    );
+    await sql.release(hold);
+    await expectRefused(
+      inTransaction(db.app, () => captureEntry(hold, lines)),
+      'LG009',
+      { message: mismatch },
+    );
+  });
+
+  it('refuses lines for a different amount than was captured', async () => {
+    const { ada, bola, hold } = await setup();
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        await capture(hold, 3_000n);
+        await captureEntry(hold, [
+          { accountId: ada, side: 'debit', amount: 2_000n },
+          { accountId: bola, side: 'credit', amount: 2_000n },
+        ]);
+      }),
+      'LG009',
+      { message: mismatch },
+    );
+  });
+
+  it('refuses paying a wallet the hold did not name', async () => {
+    const { ada, hold } = await setup();
+    const carl = await funded(0n, 'Carl');
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        await capture(hold, 3_000n);
+        await captureEntry(hold, [
+          { accountId: ada, side: 'debit', amount: 3_000n },
+          { accountId: carl, side: 'credit', amount: 3_000n },
+        ]);
+      }),
+      'LG009',
+      { message: mismatch },
+    );
+  });
+
+  it('refuses two more lines added after the checks were forced to run early', async () => {
+    const { ada, bola, hold } = await setup();
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        await capture(hold, 3_000n);
+        const entry = await captureEntry(hold, [
+          { accountId: ada, side: 'debit', amount: 3_000n },
+          { accountId: bola, side: 'credit', amount: 3_000n },
+        ]);
+        // Every check passes at this point.
+        await db.app.query('SET CONSTRAINTS ALL IMMEDIATE');
+        // Checks now run at the end of each statement, so both lines go in one statement. Added one at a
+        // time, the first would be refused as unbalanced before the capture check saw it.
+        await db.app.query(
+          `INSERT INTO ledger.postings (book_id, entry_id, account_id, direction, amount_minor)
+           VALUES ($1, $2, $3, 'debit', 1000), ($1, $2, $4, 'credit', 1000)`,
+          [book, entry, ada, bola],
+        );
+      }),
+      'LG009',
+      { message: /: 4 line\(s\)/ },
+    );
+  });
+
+  it('allows the honest capture, and refuses a second entry for the same hold', async () => {
+    const { ada, bola, hold } = await setup();
+    await sql.capture(book, hold, 3_000n);
+    expect(await sql.balance(ada)).toEqual({ posted: 7_000n, held: 0n });
+    expect(await sql.balance(bola)).toEqual({ posted: 3_000n, held: 0n });
+    await expectRefused(
+      inTransaction(db.app, () => sql.entry(book, 'capture', null, hold)),
+      '23505',
+      { constraint: 'journal_entries_captured_once' },
+    );
+  });
+});
+
+describe('a reversal must mirror its original (LG010)', () => {
+  const notMirror = /does not mirror entry/;
+
+  /** Ada with NGN 100, and NGN 10 moved from Ada to Bola. */
+  async function setup() {
+    const ada = await funded(10_000n, 'Ada');
+    const bola = await funded(0n, 'Bola');
+    const original = await sql.transfer(book, ada, bola, 1_000n);
+    return { ada, bola, original };
+  }
+
+  const reversal = (original: string, lines: SqlLine[]) => sql.post(book, 'reversal', lines, original);
+
+  it('refuses a reversal for a different amount', async () => {
+    const { ada, bola, original } = await setup();
+    await expectRefused(
+      reversal(original, [
+        { accountId: bola, side: 'debit', amount: 7n },
+        { accountId: ada, side: 'credit', amount: 7n },
+      ]),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
+  it('refuses a reversal with the sides not swapped', async () => {
+    const { ada, bola, original } = await setup();
+    await expectRefused(
+      reversal(original, [
+        { accountId: ada, side: 'debit', amount: 1_000n },
+        { accountId: bola, side: 'credit', amount: 1_000n },
+      ]),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
+  it('refuses a reversal that pays back a different wallet', async () => {
+    const { bola, original } = await setup();
+    const carl = await funded(0n, 'Carl');
+    await expectRefused(
+      reversal(original, [
+        { accountId: bola, side: 'debit', amount: 1_000n },
+        { accountId: carl, side: 'credit', amount: 1_000n },
+      ]),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
+  it('refuses one line split in two, even though the totals match', async () => {
+    const { ada, bola, original } = await setup();
+    await expectRefused(
+      reversal(original, [
+        { accountId: bola, side: 'debit', amount: 1_000n },
+        { accountId: ada, side: 'credit', amount: 600n },
+        { accountId: ada, side: 'credit', amount: 400n },
+      ]),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
+  it('refuses the mirror with an extra pair of lines', async () => {
+    const { ada, bola, original } = await setup();
+    await expectRefused(
+      reversal(original, [
+        { accountId: bola, side: 'debit', amount: 1_000n },
+        { accountId: ada, side: 'credit', amount: 1_000n },
+        { accountId: ada, side: 'debit', amount: 5n },
+        { accountId: bola, side: 'credit', amount: 5n },
+      ]),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
+  it('refuses lines added to the original after its reversal, in the same transaction', async () => {
+    const ada = await funded(10_000n, 'Ada');
+    const bola = await funded(0n, 'Bola');
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        const original = await sql.entry(book, 'transfer');
+        await sql.line(book, original, { accountId: ada, side: 'debit', amount: 1_000n });
+        await sql.line(book, original, { accountId: bola, side: 'credit', amount: 1_000n });
+        const mirror = await sql.entry(book, 'reversal', original);
+        await sql.line(book, mirror, { accountId: bola, side: 'debit', amount: 1_000n });
+        await sql.line(book, mirror, { accountId: ada, side: 'credit', amount: 1_000n });
+        // The reversal matched when it was written. These two lines make the original bigger than it.
+        await sql.line(book, original, { accountId: ada, side: 'debit', amount: 500n });
+        await sql.line(book, original, { accountId: bola, side: 'credit', amount: 500n });
+      }),
+      'LG010',
+      { message: notMirror },
+    );
+  });
+
+  it('allows the exact mirror', async () => {
+    const { ada, bola, original } = await setup();
+    await sql.reverse(book, original);
+    expect(await sql.balance(ada)).toEqual({ posted: 10_000n, held: 0n });
+    expect(await sql.balance(bola)).toEqual({ posted: 0n, held: 0n });
+  });
+});
+
+describe('the constraints migration 0002 adds', () => {
+  it('refuses a capture that names no hold, and a transfer that names one', async () => {
+    const ada = await funded(10_000n, 'Ada');
+    const bola = await funded(0n, 'Bola');
+    const hold = await sql.placeHold(book, ada, bola, 1_000n);
+    await expectRefused(
+      inTransaction(db.app, () => sql.entry(book, 'capture')),
+      '23514',
+      { constraint: 'journal_entries_capture_names_hold' },
+    );
+    await expectRefused(
+      inTransaction(db.app, () => sql.entry(book, 'transfer', null, hold)),
+      '23514',
+      { constraint: 'journal_entries_capture_names_hold' },
+    );
+  });
+
+  it("refuses a capture that names another visitor's hold", async () => {
+    const eveFriend = await sql.account(otherBook, 'Eve friend', 'wallet');
+    const otherCash = await sql.account(otherBook, 'Cash at bank', 'cash_at_bank');
+    await sql.deposit(otherBook, otherCash, eve, 5_000n);
+    const theirs = await sql.placeHold(otherBook, eve, eveFriend, 1_000n);
+    await expectRefused(
+      inTransaction(db.app, () => sql.entry(book, 'capture', null, theirs)),
+      '23503',
+      { constraint: 'journal_entries_hold_same_book' },
+    );
+  });
+
+  it('refuses a second cash at bank account in one book', async () => {
+    await expectRefused(sql.account(book, 'Cash at bank 2', 'cash_at_bank'), '23505', {
+      constraint: 'accounts_one_cash_at_bank',
+    });
   });
 });

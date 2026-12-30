@@ -178,4 +178,54 @@ export async function expectBooksBalance(owner: Client, bookId: string): Promise
     [bookId],
   );
   expect(totals.rows[0]?.debits).toBe(totals.rows[0]?.credits);
+
+  // A captured hold has one entry: the payer debited and the receiver credited, each for the captured
+  // amount. A hold in any other state has none.
+  const holds = await owner.query<{
+    id: string;
+    state: string;
+    captured: string;
+    payer: string;
+    receiver: string;
+    entries: number;
+    lines: string | null;
+  }>(
+    `SELECT h.id, h.state::text, h.captured_minor::text AS captured,
+            h.payer_account_id AS payer, h.receiver_account_id AS receiver,
+            (SELECT count(*)::int FROM ledger.journal_entries e WHERE e.hold_id = h.id) AS entries,
+            (SELECT string_agg(p.account_id || ' ' || p.direction || ' ' || p.amount_minor, ', ' ORDER BY p.direction)
+               FROM ledger.postings p JOIN ledger.journal_entries e ON e.id = p.entry_id
+              WHERE e.hold_id = h.id) AS lines
+       FROM ledger.holds h WHERE h.book_id = $1`,
+    [bookId],
+  );
+  for (const hold of holds.rows) {
+    const expected =
+      hold.state === 'captured'
+        ? {
+            entries: 1,
+            lines: `${hold.payer} debit ${hold.captured}, ${hold.receiver} credit ${hold.captured}`,
+          }
+        : { entries: 0, lines: null };
+    expect({ hold: hold.id, entries: hold.entries, lines: hold.lines }).toEqual({
+      hold: hold.id,
+      ...expected,
+    });
+  }
+
+  // A reversal's lines are its original's with the sides swapped, line for line.
+  const crooked = await owner.query<{ id: string }>(
+    `SELECT r.id FROM ledger.journal_entries r
+      WHERE r.book_id = $1 AND r.reverses_entry_id IS NOT NULL
+        AND (EXISTS (SELECT account_id, direction::text, amount_minor FROM ledger.postings WHERE entry_id = r.id
+                     EXCEPT ALL
+                     SELECT account_id, CASE direction WHEN 'debit' THEN 'credit' ELSE 'debit' END, amount_minor
+                       FROM ledger.postings WHERE entry_id = r.reverses_entry_id)
+          OR EXISTS (SELECT account_id, CASE direction WHEN 'debit' THEN 'credit' ELSE 'debit' END, amount_minor
+                       FROM ledger.postings WHERE entry_id = r.reverses_entry_id
+                     EXCEPT ALL
+                     SELECT account_id, direction::text, amount_minor FROM ledger.postings WHERE entry_id = r.id))`,
+    [bookId],
+  );
+  expect(crooked.rows).toEqual([]);
 }
