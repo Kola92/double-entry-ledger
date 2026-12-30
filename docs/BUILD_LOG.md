@@ -158,10 +158,10 @@ pauses a posting at exactly that point and runs the cleanup alongside it.
 error, to see whether anything would still notice. Three things did: the posting compares the database's balance after
 each line with the rules' answer, the books check found lines out of order, and a unit test on the error codes.
 
-**What I proved, and what I missed.** The brief listed 11 ways to break this step, and each one fails a test. I ran the ones
+**What I proved, and what I missed.** I listed 11 ways to break this step, and each one fails a test. I ran the ones
 that are races 5 times each, because a race can pass by luck. Then I broke 12 more things of my own, and 11 failed a test.
 
-That wasn't everything. In review, four more lines could be broken with every test still passing: using `now()` instead of
+That wasn't everything. On a second pass, four more lines could be broken with every test still passing: using `now()` instead of
 `clock_timestamp()`, once when expiring holds and once when checking the book, leaving out the `ROLLBACK` before a retry
 returns its saved receipt, and the claim that a retry's receipt was identical text. Each now has a test that fails without
 it. Two guards still can't be caught on their own, because a second check backs each one: the check that every named
