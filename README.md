@@ -3,8 +3,9 @@
 A service that records money the way a bank does. Every movement is written as at least two lines that cancel
 out, history is never edited, and the books are checked against a bank statement.
 
-**Status: in progress, step 4 of 10.** The ledger's rules exist as tested pure functions, the database enforces them too,
-and deposits, transfers and payouts post with row locks and safe retries. There are no HTTP routes yet. This README says
+**Status: in progress, step 5 of 10.** The ledger's rules exist as tested pure functions, the database enforces them too,
+and deposits, transfers, payouts, holds, captures, releases and reversals post with row locks and safe retries. There are
+no HTTP routes yet. This README says
 what exists today, and grows with each step.
 
 ## What it will show
@@ -36,7 +37,7 @@ below zero. A refusal comes back as a code, such as `INSUFFICIENT_FUNDS`, never 
 
 ## The database
 
-The schema is one plain SQL migration in `apps/api/migrations`. The app connects as `ledger_app`, which can read
+The schema is two plain SQL migrations in `apps/api/migrations`. The app connects as `ledger_app`, which can read
 everything and add rows, and nothing more:
 
 - A balance moves only through triggers. The app can't insert or update one.
@@ -44,18 +45,28 @@ everything and add rows, and nothing more:
 - At commit, every entry has two or more lines, and its debits equal its credits.
 - A line can only join an entry made in the same transaction.
 - Every foreign key includes the book, so nothing can reach into another visitor's demo ledger.
+- At commit, a captured hold has exactly one entry, moving the captured amount from the payer to the receiver.
+- At commit, a reversal's lines are its original's lines with the sides swapped, line for line.
 
 **The one exception:** whole demo books are deleted 24 hours after they're made, by a single function that only
 accepts expired books. History inside a live book can't be changed.
 
 ## Posting money
 
-Each deposit, transfer or payout is one transaction, in a fixed order: claim the idempotency key, check the book is live,
-lock the balance rows sorted by account id, expire overdue holds, ask the rules, write the entry, save the response, commit.
+Every operation is one transaction, through the same steps in the same order: claim the idempotency key, check the book is
+live, lock the balance rows sorted by account id, expire overdue holds, then the operation's own part, save the response,
+commit. A capture or release locks the hold only after the balances. A reversal checks for an earlier reversal only after
+them.
 
 - **Fifty transfers at once** from a wallet that can afford twenty: exactly twenty post.
+- **Fifty captures of one hold** with fifty keys: one posts, the rest are told the hold isn't active.
+- **Fifty reversals of one entry:** one posts, the rest are told it's already reversed.
 - **The same request twice,** with the same key, posts once and returns the same receipt.
+- **A hold that expires mid-capture** is refused honestly. No lock can stop a clock.
 - **A raw database error** is reported as `INTERNAL` and logged, never dressed up as a refusal.
+
+The balance read takes no lock. Available money is posted minus the holds that are active and not yet expired, so a hold
+that ran out frees its money at once, even before anything writes to that wallet.
 
 ## Layout
 

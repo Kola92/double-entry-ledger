@@ -175,3 +175,50 @@ and the same key posts on the next try. The test ends the database session while
 
 One more trap: without the fix, that database test still counted as passed. Vitest reported the crash separately as an
 unhandled error and exited with code 1. So there's a plain unit test as well, and I read the exit code, not only the count.
+
+## Step 5: holds, captures, releases and reversals
+
+A hotel deposit is the easiest way to picture a hold. At check-in the hotel reserves NGN 50,000 on your card. The money
+is still yours, but you can't spend it. At check-out the hotel takes what you owe, say NGN 30,000, and the other
+NGN 20,000 is free again. If the hotel never takes anything, the hold runs out on its own. A refund later is a new entry
+that undoes the charge, not an edit to the old one.
+
+**Two ways the books could tell a false story.** Before this step, the database made every entry balance, but it didn't
+check what an entry claimed. The app could mark a hold captured without writing any entry, so the hotel would look paid
+while no money moved. Or it could "reverse" a NGN 10 transfer with 7 kobo from another wallet. Both still balanced. So
+migration `0002` adds two checks that run at commit: a captured hold has exactly one entry moving the captured amount from
+the payer to the receiver (`LG009`), and a reversal's lines are its original's lines with the sides swapped (`LG010`).
+I tried 18 ways around them directly in SQL as the app's role, and checked each one was refused for the right reason.
+
+**One order for everything.** Seven operations now share one set of steps: claim the key, check the book, read what
+never changes, lock the balances, expire overdue holds, then the operation's own part. A capture locks the hold only
+after the balances. A transfer that expires that same hold has locked the payer's balance first too, so the two queue
+up instead of waiting on each other. I tested that by pausing a capture just before its locks while a transfer expired
+its hold. With the hold locked first instead, that test deadlocked 5 times out of 5.
+
+**Panel question.** _A customer's hold expires at the exact moment the hotel captures it. Who wins, and how do you know?_
+The clock wins, and the database decides it, not the app. If the hold expired before the capture is judged, the capture
+expires it first and then reads it as expired: refused. The harder case is when it expires after the rules said yes but
+before the write. No lock can stop a clock. So the hold's own trigger compares `clock_timestamp()` with the expiry at the
+moment of the update, and refuses it (`LG006`). The posting reports that as `HOLD_NOT_ACTIVE`, rolls everything back, and
+logs nothing, because it's an honest refusal, not a bug. I know because a test pauses a capture right after the rules
+said yes, sleeps until the database's clock passes the expiry, then lets it go on. The hold is still untouched and no
+money moved. When I removed the line that turns `LG006` into `HOLD_NOT_ACTIVE`, that test failed 5 times out of 5.
+
+**What I broke, and what survived.** I broke 8 things in the posting code and 11 in the migration. Each race ran 5 times.
+Four survived, and each one survives for a reason I can name:
+
+- Removing only the hold's row lock. The balance lock already lines up every capture of that hold.
+- Removing the capture check on entries, or the reversal check on entries. The same checks on lines cover them,
+  because an entry with no lines is already refused.
+- Counting the payer's and receiver's lines together in the capture check. The balance check refuses the two-payer-lines
+  case anyway.
+
+One more survived the first time: removing the reversal check on lines. My test added lines to an original after its
+reversal, but the check on the entry still ran at commit and caught it. The check on lines only matters when the app forces
+the checks to run early with `SET CONSTRAINTS ALL IMMEDIATE` and then adds lines. I added that test, and it now fails
+without the trigger.
+
+**A refusal undoes its own clean-up.** I expected a capture of an expired hold to leave the hold marked expired. It doesn't:
+the refusal rolls back the whole transaction, the expiry with it. The money is still free in the balance read, which
+counts only holds that are active and not yet expired, and the next write that commits on that wallet marks it.
