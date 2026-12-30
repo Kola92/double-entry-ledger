@@ -66,3 +66,48 @@ fail its own balance check?_
 The capture releases the hold first, then writes the lines. Done the other way round, the money is counted twice for
 a moment, as held and as spent, and the wallet looks NGN 5,000 overdrawn. There's a test for exactly this case, and
 it fails if the order is swapped.
+
+## Step 3: the database rules
+
+**What I built.** The tables, the app's role and the triggers, as one plain SQL migration in `apps/api/migrations`, with a
+small runner that applies it. The app connects as `ledger_app`, which can add rows and read them, and nothing else. 44
+database tests check what it can't do, what it still can, and that the database and `packages/domain` agree.
+
+**The idea: a vault.** Step 2 trained a careful cashier. Step 3 builds a vault that a careless cashier still can't break.
+The app can ask for a line to be added. It can't touch a balance, edit history or post half an entry.
+
+**One trigger, up close.** When the app adds a line, a trigger runs before the row is written:
+
+```sql
+UPDATE ledger.account_balances
+   SET posted_minor = posted_minor + CASE WHEN NEW.direction = account_side THEN NEW.amount_minor
+                                          ELSE -NEW.amount_minor END
+ WHERE account_id = NEW.account_id
+RETURNING posted_minor INTO NEW.balance_after_minor;
+```
+
+The app has no right to update `posted_minor`. The trigger runs as the owner, so it can, and it's the only thing that
+does. A line on the account's normal side grows it: a credit grows a wallet, a debit grows cash at bank. If the result
+breaks `posted_minor - held_minor >= 0` on a wallet, the `CHECK` refuses the line and the whole entry goes with it.
+
+The trigger also runs with an empty `search_path` and writes every table name in full. Without that, a caller could make
+a table of their own called `account_balances` earlier on the path, and the trigger would quietly write to it instead.
+
+**Panel question.** _Your app already checks the balance. Why check it again in the database?_
+Because the app's check is only as good as the code path that runs it. Step 4 adds locks so two requests can't both pass
+the app's check against the same stale balance, but any path that forgets the lock, or a bug in the check itself, would
+still write an overdraft. The database check can't be skipped by any path: the app's role has no other way to move a
+balance. The app gives the clear answer, `INSUFFICIENT_FUNDS`. The database is the safety net that makes a wrong answer
+impossible to store.
+
+**Every refusal checks its reason.** A test that only expects an error can pass for the wrong reason. In an early version
+of the over-cap test, a hold for NGN 1 billion and 1 kobo was refused, but as an overdraft: the trigger moved the balance
+before the row's own `CHECK` ran. The test that runs the same movements through both sides caught it, and the trigger
+now checks the amount first.
+
+**What I proved.** I broke the schema 30 ways, one at a time, on a throwaway database each time, and checked that a test
+failed for each one: the 8 from the plan, and 22 more, one for every other rule. Two survived at first, and each led to a
+new test.
+
+**Not in this step.** The posting code, the locks and the race test (step 4). The statement and reconciliation tables
+(step 6).

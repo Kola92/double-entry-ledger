@@ -3,9 +3,9 @@
 A service that records money the way a bank does. Every movement is written as at least two lines that cancel
 out, history is never edited, and the books are checked against a bank statement.
 
-**Status: in progress, step 2 of 10.** The repository, the tool chain and CI are in place, and the ledger's rules
-exist as tested pure functions. Nothing talks to a database yet. This README says what exists today, and grows
-with each step.
+**Status: in progress, step 3 of 10.** The repository, the tool chain and CI are in place. The ledger's rules exist as
+tested pure functions, and the database enforces them too. No API calls touch the database yet. This README says what
+exists today, and grows with each step.
 
 ## What it will show
 
@@ -20,7 +20,7 @@ Parts marked planned arrive with their step.
 | Part     | Choice                                                                                   |
 | -------- | ---------------------------------------------------------------------------------------- |
 | API      | NestJS on Node, TypeScript. Hosting on Render: planned (step 7)                          |
-| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon: planned (step 3)          |
+| Database | PostgreSQL 18, plain SQL through `pg`, no ORM. Hosted on Neon: being set up (step 3)     |
 | Rules    | `packages/domain`, pure functions with no database                                       |
 | Web      | Vue 3 and Vite. Vue Router and Pinia: planned (step 9). Static hosting: planned (step 7) |
 | Tests    | Vitest everywhere                                                                        |
@@ -34,10 +34,24 @@ Why each choice was made, and what it costs, is in [docs/DECISIONS.md](docs/DECI
 strings. Each movement posts through one check: two or more lines, one currency, debits equal credits, and no wallet
 below zero. A refusal comes back as a code, such as `INSUFFICIENT_FUNDS`, never as an exception.
 
+## The database
+
+The schema is one plain SQL migration in `apps/api/migrations`. The app connects as `ledger_app`, which can read
+everything and add rows, and nothing more:
+
+- A balance moves only through triggers. The app can't insert or update one.
+- Entries and lines are never updated or deleted. A mistake is fixed by a reversal, once per entry.
+- At commit, every entry has two or more lines, and its debits equal its credits.
+- A line can only join an entry made in the same transaction.
+- Every foreign key includes the book, so nothing can reach into another visitor's demo ledger.
+
+**The one exception:** whole demo books are deleted 24 hours after they're made, by a single function that only
+accepts expired books. History inside a live book can't be changed.
+
 ## Layout
 
 ```
-apps/api          NestJS API (today: GET /health)
+apps/api          NestJS API (today: GET /health), migrations and the migration runner
 apps/web          Vue app (today: one component)
 packages/domain   The ledger's rules as pure functions
 scripts           The checks CI runs
@@ -57,17 +71,26 @@ npm run build
 npm test
 ```
 
+To apply the migrations, connect as the role that will own the schema, never as `ledger_app` and never as a superuser:
+
+```bash
+npm run build
+DATABASE_URL=postgres://owner@host/db npm run migrate -w @ledger/api
+```
+
+It applies each new file once, in order, and refuses to run if a file it already applied has changed.
+
 `npm test` needs no database. `npm run test:db` needs `DATABASE_URL` pointing at a Postgres 18 server (see
 `.env.example`). Without one it fails rather than skipping, so a missing database can't hide.
 
 ## What CI checks on every push
 
-| Job       | Checks                                                                                               |
-| --------- | ---------------------------------------------------------------------------------------------------- |
-| `linux`   | Format, lint, type check, build, `npm test`, and `npm run test:db` against Postgres 18.7, on Node 24 |
-| `windows` | Format, lint, type check, build and `npm test`, on Node 22.22.3                                      |
-| `counts`  | Both systems passed the same number of tests, and no suite skipped anything                          |
-| `history` | Every commit's author, every commit message and every tracked file, across the whole history         |
+| Job       | Checks                                                                                                                                                   |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `linux`   | Format, lint, type check, build, `npm test`, and `npm run test:db` against Postgres 18.7, on Node 24. Migrations run as an owner role, not the superuser |
+| `windows` | Format, lint, type check, build and `npm test`, on Node 22.22.3                                                                                          |
+| `counts`  | Both systems passed the same number of tests, and no suite skipped anything                                                                              |
+| `history` | Every commit's author, every commit message and every tracked file, across the whole history                                                             |
 
 ## Licence
 

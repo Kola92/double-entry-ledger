@@ -154,3 +154,30 @@ Date: 28 Dec 2026. Status: accepted.
 - **Traded away:** one more rule to explain.
 - **Breaks if it changes:** a cap near the ceiling would let a balance overflow, and the visitor would see a raw
   database error instead of a clear refusal.
+
+## ADR-004: The database owns the balances, the clocks and the cap
+
+Date: 30 Dec 2026. Status: accepted.
+
+**Decision.** Four rules from the step 3 schema, on top of the design's:
+
+1. **The database makes each balance row, at zero,** when an account is made. The app can't insert one.
+2. **`held_minor` can't go below zero,** checked on its own as well as in `posted - held >= 0`.
+3. **The database sets `created_xid`, `created_at`, a book's `expires_at` and each line's `balance_after_minor`.** The
+   app has no right to write any of them.
+4. **The NGN 1 billion cap from ADR-003 is a `CHECK`** on lines and holds, and the triggers check it before they move a
+   balance.
+
+- **Solves:**
+  1. Stopping the app from updating a balance isn't enough if it can insert one that already says NGN 1 million.
+  2. Posted -5,000 and held -5,000 pass `posted - held >= 0`. Two wrong numbers can cancel out.
+  3. If the app could choose `created_xid`, it could reopen an old entry. If it could choose `expires_at`, it could keep
+     a demo book alive for ever.
+  4. ADR-003 holds even if the app forgets it. Checking the amount first means an over-cap payout is refused for its
+     amount, not reported as an overdraft.
+- **Traded away:** each rule lives in two places, `packages/domain` and the schema. A test runs the same 400 movements
+  through both and fails if they ever disagree, including on the reason for a refusal.
+- **Breaks if it changes:** drop any of the four and a bug in the API could write a balance the lines don't explain.
+  Each one has a test that fails when it's removed.
+
+The statement and reconciliation tables wait for step 6, when they're first used.
