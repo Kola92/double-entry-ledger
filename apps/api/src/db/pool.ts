@@ -29,5 +29,12 @@ export function createPool(options: PoolOptions): Pool {
     options.onIdleError ??
       ((error) => console.error(`database pool: idle connection failed: ${error.message}`)),
   );
+  // The pool stops listening for errors on a connection while it's handed out. Losing that connection
+  // (Neon restarting, a network drop) then raises an 'error' event with no listener, and the whole
+  // process exits. This listener keeps it alive. The query on that connection still fails, and the
+  // posting reports and logs that failure.
+  pool.on('connect', (client) => {
+    client.on('error', () => undefined);
+  });
   return pool;
 }

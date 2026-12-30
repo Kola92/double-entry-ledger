@@ -3,7 +3,14 @@ import { DatabaseError } from 'pg';
 
 /** Every way a posting can be refused, as the API will report it. */
 export type PostingErrorCode =
-  RefusalCode | 'ACCOUNT_NOT_FOUND' | 'BOOK_NOT_FOUND' | 'BOOK_EXPIRED' | 'KEY_REUSED' | 'BUSY' | 'INTERNAL';
+  | RefusalCode
+  | 'ACCOUNT_NOT_FOUND'
+  | 'BOOK_NOT_FOUND'
+  | 'BOOK_EXPIRED'
+  | 'KEY_REUSED'
+  | 'INVALID_KEY'
+  | 'BUSY'
+  | 'INTERNAL';
 
 /** A refusal the posting code decided on, so the transaction is rolled back and the code returned. */
 export class PostingRefused extends Error {

@@ -5,8 +5,13 @@ import { PostingRefused, postingErrorCode, type ErrorLog, type PostingErrorCode 
 import { requestHash, type Operation } from './request-hash';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// The key arrives in an HTTP header: 1 to 255 visible ASCII characters, no spaces or control characters.
+const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,255}$/;
 
-/** What a posting returns, and what a retry with the same key gets back, byte for byte. */
+/**
+ * What a posting returns. A retry with the same key gets back the same stored value, so the JSON text is
+ * identical too.
+ */
 export interface Receipt {
   entryId: string;
   kind: Operation['kind'];
@@ -153,9 +158,23 @@ export class PostingService {
     const ids = operation.kind === 'transfer' ? [operation.fromId, operation.toId] : [operation.walletId];
     if (!UUID.test(bookId)) return { ok: false, code: 'BOOK_NOT_FOUND' };
     if (!ids.every((id) => UUID.test(id))) return { ok: false, code: 'ACCOUNT_NOT_FOUND' };
+    // A bad key is the caller's mistake. Refuse it before taking a connection, so it can't fill the log.
+    if (!IDEMPOTENCY_KEY.test(key)) return { ok: false, code: 'INVALID_KEY' };
     const hash = requestHash(operation);
 
-    const client = await this.pool.connect();
+    // A full pool, or a database that can't be reached, means nothing was written. Saying BUSY lets the
+    // caller try again. Any failure to get a connection counts, so nothing depends on pg's message text.
+    let client: PoolClient;
+    try {
+      client = await this.pool.connect();
+    } catch (error) {
+      this.log.error(
+        `no database connection for a posting: ${error instanceof Error ? error.message : 'unknown error'}`,
+      );
+      return { ok: false, code: 'BUSY' };
+    }
+    // Set when the connection itself has failed, so it's thrown away instead of going back to the pool.
+    let broken = false;
     try {
       await client.query('BEGIN');
       // SET LOCAL lasts until this transaction ends. A posting stuck behind one slow transaction then
@@ -177,6 +196,8 @@ export class PostingService {
           'SELECT request_hash, response FROM ledger.idempotency_keys WHERE book_id = $1 AND key = $2',
           [bookId, key],
         );
+        // Ends the transaction before the connection goes back to the pool. Without it, the next posting
+        // to use this connection would inherit an open transaction.
         await client.query('ROLLBACK');
         const row = saved.rows[0];
         if (!row || row.request_hash !== hash) return { ok: false, code: 'KEY_REUSED' };
@@ -271,19 +292,25 @@ export class PostingService {
             held: account.held.toString(),
           })),
       };
-      await client.query('UPDATE ledger.idempotency_keys SET response = $3 WHERE book_id = $1 AND key = $2', [
-        bookId,
-        key,
-        JSON.stringify(receipt),
-      ]);
+      // The answer is the stored value, not the object built above. jsonb keeps keys in its own order,
+      // so this is the only way the first answer and every retry are the same text.
+      const stored = await client.query<{ response: Receipt }>(
+        'UPDATE ledger.idempotency_keys SET response = $3 WHERE book_id = $1 AND key = $2 RETURNING response',
+        [bookId, key, JSON.stringify(receipt)],
+      );
       await client.query('COMMIT');
-      return { ok: true, receipt };
+      return { ok: true, receipt: stored.rows[0]!.response };
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        broken = true;
+      }
       return { ok: false, code: postingErrorCode(error, this.log) };
     } finally {
-      // Every path gives the connection back, a refusal included. A leak here empties the pool.
-      client.release();
+      // Every path gives the connection back, a refusal included. A leak here empties the pool. A
+      // connection that couldn't even roll back is closed instead of reused.
+      client.release(broken);
     }
   }
 

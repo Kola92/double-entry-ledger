@@ -12,6 +12,7 @@ const NGN = (naira: number): bigint => BigInt(naira) * 100n;
 const pools: Pool[] = [];
 let db: TestDatabase;
 let logged: string[];
+let bookIdForClock = '';
 
 function service(options: { max?: number; lockTimeoutMs?: number; connectionTimeoutMillis?: number } = {}) {
   const pool = createPool({
@@ -41,6 +42,35 @@ async function posted(bookId: string, accountId: string): Promise<bigint> {
     [bookId, accountId],
   );
   return BigInt(rows[0]!.posted_minor);
+}
+
+/** Sleeps until the database's clock is past the hold's expiry, however long the test took to get here. */
+async function waitUntilExpired(holdId: string): Promise<void> {
+  await db.app.query(
+    `SELECT pg_sleep(greatest(0, extract(epoch FROM expires_at - clock_timestamp())) + 0.05)
+       FROM ledger.holds WHERE id = $1`,
+    [holdId],
+  );
+}
+
+/** An onStep hook that pauses the first posting to reach `step`, runs `during`, then lets it go on. */
+function pauseAt(step: string, during: () => Promise<void>) {
+  let done = false;
+  return async (reached: string): Promise<void> => {
+    if (done || reached !== step) return;
+    done = true;
+    await during();
+  };
+}
+
+/** Ends the one ledger_app session that's idle inside a transaction: the paused posting. */
+async function killPausedPosting(): Promise<number> {
+  const { rows } = await db.app.query<{ n: number }>(
+    `SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity
+      WHERE datname = current_database() AND usename = 'ledger_app'
+        AND state = 'idle in transaction' AND pid <> pg_backend_pid()`,
+  );
+  return rows[0]?.n ?? 0;
 }
 
 beforeAll(async () => {
@@ -102,7 +132,9 @@ describe('safe retries', () => {
       ),
     );
     expect(tally(outcomes)).toEqual({ posted: 20 });
-    for (const outcome of outcomes) expect(outcome).toEqual(outcomes[0]);
+    // The same text, not only the same values: a client that hashes or signs the response would see a
+    // difference in key order.
+    for (const outcome of outcomes) expect(JSON.stringify(outcome)).toBe(JSON.stringify(outcomes[0]));
     const { rows } = await db.owner.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM ledger.journal_entries WHERE book_id = $1 AND kind = 'transfer'",
       [bookId],
@@ -190,13 +222,14 @@ describe('holds, books and accounts', () => {
       accounts.ada,
       accounts.bola,
       STARTING_BALANCE_KOBO,
-      300,
+      // 1.5 seconds, so a slow moment on CI can't let it expire before the first transfer.
+      1_500,
     );
     expect(await ledger.transfer(bookId, 'before', accounts.ada, accounts.bola, NGN(1_000))).toEqual({
       ok: false,
       code: 'INSUFFICIENT_FUNDS',
     });
-    await db.app.query('SELECT pg_sleep(0.4)');
+    await waitUntilExpired(hold);
     expect((await ledger.transfer(bookId, 'after', accounts.ada, accounts.bola, NGN(1_000))).ok).toBe(true);
     const { rows } = await db.owner.query<{ state: string }>('SELECT state FROM ledger.holds WHERE id = $1', [
       hold,
@@ -383,5 +416,146 @@ describe('creating a book', () => {
     } finally {
       await db.owner.query('GRANT EXECUTE ON FUNCTION ledger.delete_expired_books(integer) TO ledger_app');
     }
+  });
+});
+
+describe('failures in the middle of a posting', () => {
+  it('a connection lost while the balances are locked: INTERNAL, the process stays up, and the same key then posts', async () => {
+    logged = [];
+    let killed = 0;
+    const pool = createPool({ connectionString: db.appUrl, max: 2 });
+    pools.push(pool);
+    const ledger = new PostingService(pool, {
+      log: { error: (message) => logged.push(message) },
+      onStep: pauseAt('balances-locked', async () => {
+        killed = await killPausedPosting();
+      }),
+    });
+    const { bookId, accounts } = await service().createBook();
+    expect(await ledger.transfer(bookId, 'cut', accounts.ada, accounts.bola, NGN(1_000))).toEqual({
+      ok: false,
+      code: 'INTERNAL',
+    });
+    expect(killed).toBe(1);
+    expect(logged.length).toBeGreaterThan(0);
+    // The broken connection was thrown away, so the next posting gets a working one.
+    expect((await ledger.transfer(bookId, 'cut', accounts.ada, accounts.bola, NGN(1_000))).ok).toBe(true);
+    expect(await posted(bookId, accounts.ada)).toBe(NGN(19_000));
+    await expectBooksBalance(db.owner, bookId);
+  });
+
+  it('a full pool answers BUSY to everyone instead of throwing', async () => {
+    // Two connections, both stuck behind a lock held elsewhere. The other three requests can't get a
+    // connection within 300 ms. All five must still come back as an outcome.
+    logged = [];
+    const pool = createPool({ connectionString: db.appUrl, max: 2, connectionTimeoutMillis: 300 });
+    pools.push(pool);
+    const ledger = new PostingService(pool, {
+      lockTimeoutMs: 2_000,
+      log: { error: (message) => logged.push(message) },
+    });
+    const { bookId, accounts } = await service().createBook();
+    const other = await db.connectApp();
+    await other.query('BEGIN');
+    await other.query('SELECT 1 FROM ledger.account_balances WHERE account_id = $1 FOR UPDATE', [
+      accounts.ada,
+    ]);
+    try {
+      const outcomes = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          ledger.transfer(bookId, `full${i}`, accounts.ada, accounts.bola, NGN(1)),
+        ),
+      );
+      expect(tally(outcomes)).toEqual({ BUSY: 5 });
+      expect(logged.filter((line) => line.startsWith('no database connection')).length).toBe(3);
+    } finally {
+      await other.query('ROLLBACK');
+    }
+  });
+
+  it('a hold that expires while the posting waits for a lock is judged by the clock after the wait', async () => {
+    // now() would be the transaction's start, before the wait, when the hold was still live.
+    const ledger = service();
+    const { bookId, accounts } = await ledger.createBook();
+    const hold = await new SqlLedger(db.app).placeHold(
+      bookId,
+      accounts.ada,
+      accounts.bola,
+      STARTING_BALANCE_KOBO,
+      1_500,
+    );
+    const other = await db.connectApp();
+    await other.query('BEGIN');
+    await other.query('SELECT 1 FROM ledger.account_balances WHERE account_id = $1 FOR UPDATE', [
+      accounts.ada,
+    ]);
+    const transfer = ledger.transfer(bookId, 'waited', accounts.ada, accounts.bola, NGN(1_000));
+    await other.query('SELECT pg_sleep(2)');
+    await other.query('ROLLBACK');
+    expect((await transfer).ok).toBe(true);
+    const { rows } = await db.owner.query<{ state: string }>('SELECT state FROM ledger.holds WHERE id = $1', [
+      hold,
+    ]);
+    expect(rows[0]?.state).toBe('expired');
+  });
+
+  it('a book that expires during the posting is refused, judged by the clock, not the transaction start', async () => {
+    const ledger = new PostingService(
+      (() => {
+        const pool = createPool({ connectionString: db.appUrl, max: 2 });
+        pools.push(pool);
+        return pool;
+      })(),
+      {
+        onStep: pauseAt('key-claimed', async () => {
+          await db.owner.query('UPDATE ledger.books SET expires_at = clock_timestamp() WHERE id = $1', [
+            bookIdForClock,
+          ]);
+        }),
+      },
+    );
+    const made = await service().createBook();
+    bookIdForClock = made.bookId;
+    expect(
+      await ledger.transfer(made.bookId, 'ending', made.accounts.ada, made.accounts.bola, NGN(1)),
+    ).toEqual({
+      ok: false,
+      code: 'BOOK_EXPIRED',
+    });
+  });
+
+  it('a retry that returns a saved receipt leaves no transaction open on its connection', async () => {
+    // One connection, so the retry runs on the same one as the first posting.
+    const pool = createPool({ connectionString: db.appUrl, max: 1 });
+    pools.push(pool);
+    const ledger = new PostingService(pool);
+    const { bookId, accounts } = await service().createBook();
+    const first = await ledger.transfer(bookId, 'again', accounts.ada, accounts.bola, NGN(1_000));
+    const retry = await ledger.transfer(bookId, 'again', accounts.ada, accounts.bola, NGN(1_000));
+    expect(JSON.stringify(retry)).toBe(JSON.stringify(first));
+    // As ledger_app: Postgres shows another role's session state only to that role or a superuser.
+    const { rows } = await db.app.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname = current_database() AND usename = 'ledger_app' AND state = 'idle in transaction'`,
+    );
+    expect(rows[0]?.n).toBe(0);
+  });
+});
+
+describe('idempotency keys from the caller', () => {
+  it('refuses an empty key, one of 256 characters, one with a zero byte and one with a space, as INVALID_KEY', async () => {
+    logged = [];
+    const ledger = service();
+    const { bookId, accounts } = await ledger.createBook();
+    for (const key of ['', 'k'.repeat(256), 'a\u0000b', 'a b']) {
+      expect(await ledger.transfer(bookId, key, accounts.ada, accounts.bola, NGN(1))).toEqual({
+        ok: false,
+        code: 'INVALID_KEY',
+      });
+    }
+    expect(logged).toEqual([]);
+    expect((await ledger.transfer(bookId, '~'.repeat(255), accounts.ada, accounts.bola, NGN(1))).ok).toBe(
+      true,
+    );
   });
 });
