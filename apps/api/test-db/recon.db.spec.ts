@@ -421,6 +421,75 @@ describe('direct SQL on the new tables, as ledger_app', () => {
     );
   });
 
+  it('refuses a line number twice on a statement, and lines or items that cross books or statements', async () => {
+    const mine = await setup();
+    const theirs = await setup();
+    const line = (book: string, statementId: string, lineNo: number) =>
+      db.app.query(
+        `INSERT INTO ledger.statement_lines (book_id, statement_id, line_no, bank_ref, direction, amount_minor, value_date)
+         VALUES ($1, $2, $3, 'CHG-1', 'out', 5000, '2027-01-08')`,
+        [book, statementId, lineNo],
+      );
+    const newStatement = (book: string) =>
+      db.app.query<{ id: string }>(
+        `INSERT INTO ledger.statements (book_id, closing_date, seed, planted) VALUES ($1, '2027-01-08', 1, '[]')
+         RETURNING id`,
+        [book],
+      );
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        const statement = await newStatement(mine.book);
+        await line(mine.book, statement.rows[0]!.id, 1);
+        await line(mine.book, statement.rows[0]!.id, 1);
+      }),
+      '23505',
+      { constraint: 'statement_lines_line_no_once' },
+    );
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        const statement = await newStatement(theirs.book);
+        await line(mine.book, statement.rows[0]!.id, 1);
+      }),
+      '23503',
+      { constraint: 'statement_lines_statement_same_book' },
+    );
+    // A run on one statement can't name a line from another statement, even in the same book.
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        const statement = await newStatement(mine.book);
+        const run = await db.app.query<{ id: string }>(
+          `INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+           VALUES ($1, $2, '2027-01-08', 'breaks', 0, 0) RETURNING id`,
+          [mine.book, statement.rows[0]!.id],
+        );
+        await db.app.query(
+          `INSERT INTO ledger.recon_items (book_id, statement_id, run_id, type, statement_line_id, difference_minor)
+           VALUES ($1, $2, $3, 'missing_from_ledger', $4, -500)`,
+          [mine.book, statement.rows[0]!.id, run.rows[0]!.id, mine.lineId],
+        );
+      }),
+      '23503',
+      { constraint: 'recon_items_line_same_statement' },
+    );
+    // Their run is made in the same transaction, so only the foreign key can be what refuses it.
+    await expectRefused(
+      inTransaction(db.app, async () => {
+        const run = await db.app.query<{ id: string }>(
+          `INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+           VALUES ($1, $2, '2027-01-08', 'breaks', 0, 0) RETURNING id`,
+          [theirs.book, theirs.statementId],
+        );
+        await db.app.query(
+          `INSERT INTO ledger.recon_items (book_id, statement_id, run_id, type, entry_id, difference_minor)
+           VALUES ($1, $2, $3, 'missing_from_bank', $4, 500)`,
+          [mine.book, mine.statementId, run.rows[0]!.id, mine.entry],
+        );
+      }),
+      '23503',
+      { constraint: 'recon_items_run_same_book' },
+    );
+  });
+
   it('refuses a second entry with the same bank reference in one book, and a chosen created_xid', async () => {
     const { book, cash, wallet } = await setup();
     await expectRefused(
