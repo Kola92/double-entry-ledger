@@ -479,7 +479,7 @@ export class PostingService {
   private async writeHistory(client: PoolClient, bookId: string, starting: Posting): Promise<string> {
     const { rows } = await client.query<{ id: string; today: string }>(
       `INSERT INTO ledger.accounts (book_id, name, type) VALUES ($1, 'Corner Shop', 'wallet')
-       RETURNING id, (clock_timestamp() AT TIME ZONE 'Africa/Lagos')::date::text AS today`,
+       RETURNING id, ${lagosDate('clock_timestamp()')} AS today`,
       [bookId],
     );
     const shopId = rows[0]!.id;
@@ -513,7 +513,7 @@ export class PostingService {
     return this.transaction(async (client): Promise<StatementOutcome> => {
       await liveBook(client, bookId);
       const today = await client.query<{ today: string }>(
-        "SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lagos')::date::text AS today",
+        `SELECT ${lagosDate('clock_timestamp()')} AS today`,
       );
       const closingDate = today.rows[0]!.today;
       const made = makeStatement({
@@ -930,6 +930,16 @@ export class PostingService {
 }
 
 /**
+ * The SQL for a timestamp's date in Lagos, as 'YYYY-MM-DD' text. Written once and used for the statement's
+ * closing date, Corner Shop's "today" and every movement's date, so the one test that pins it down covers all
+ * three. Between midnight and 1 a.m. in Lagos, the UTC date is still the day before. Text, because pg would turn
+ * a date into a JavaScript Date at local midnight. Only ever called with a fixed SQL expression, never input.
+ */
+export function lagosDate(timestamp: 'clock_timestamp()' | 'e.effective_at'): string {
+  return `(${timestamp} AT TIME ZONE 'Africa/Lagos')::date::text`;
+}
+
+/**
  * Refuses a book that doesn't exist or has expired. The cleanup only runs now and then, so the database alone
  * would still accept work on an expired book until it's removed.
  */
@@ -957,7 +967,7 @@ export async function readMovements(client: Pick<PoolClient, 'query'>, bookId: s
   }>(
     `SELECT e.id AS entry_id, e.bank_ref,
             sum(CASE p.direction WHEN 'debit' THEN p.amount_minor ELSE -p.amount_minor END)::text AS net,
-            (e.effective_at AT TIME ZONE 'Africa/Lagos')::date::text AS date
+            ${lagosDate('e.effective_at')} AS date
        FROM ledger.journal_entries e
        JOIN ledger.postings p ON p.entry_id = e.id
        JOIN ledger.accounts a ON a.id = p.account_id AND a.type = 'cash_at_bank'

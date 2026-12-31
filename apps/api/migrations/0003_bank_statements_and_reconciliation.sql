@@ -47,7 +47,9 @@ CREATE TABLE ledger.statement_lines (
 
 CREATE TABLE ledger.recon_runs (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
-  book_id uuid NOT NULL,
+  -- Its own key to the book, not only through the statement. It locks the book row before anything else, so the
+  -- cleanup skips this book instead of deadlocking with a run that's still being saved.
+  book_id uuid NOT NULL REFERENCES ledger.books (id),
   statement_id uuid NOT NULL,
   as_of date NOT NULL,
   status text NOT NULL CHECK (status IN ('clean', 'breaks')),

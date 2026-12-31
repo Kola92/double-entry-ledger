@@ -216,9 +216,9 @@ statements, their lines, runs and the items of each run.
 
 - **History comes from a third wallet, Corner Shop,** with 12 deposits and payouts backdated over the last 10 working
   days. "Missing" and "late" need movements that are days old, and a new book is minutes old. Ada and Bola don't change,
-  so the races still start from exactly NGN 20,000. Agreed with Kola on 31 Dec.
+  so the races still start from exactly NGN 20,000.
 - **Money the bank shows going the other way is a wrong amount,** not a seventh kind of break. Amounts are compared
-  signed, so +1,000 and -1,000 differ by 2,000. Agreed with Kola on 31 Dec.
+  signed, so +1,000 and -1,000 differ by 2,000.
 - **A movement is an entry's net effect on cash at bank, whatever its kind.** A "transfer" written straight into the
   database that touched the bank still shows up. This replaces ADR-002's "only deposits and payouts are reconciled".
 - **Every item has a difference, ours minus the bank's, and they add up to our total minus the bank's.** Every kobo of
@@ -231,6 +231,9 @@ statements, their lines, runs and the items of each run.
   lines have ids, so it names them by number. The matcher also breaks ties between copies by it.
 - **`in` and `out`, not debit and credit.** A bank prints a deposit as a credit, but on our cash account it's a debit.
 - **One bank reference per entry in a book,** as a unique index. Two entries sharing one couldn't be told apart.
+- **A run has its own key to its book,** not only one through its statement. Its first insert locks the book's row,
+  so the expired-book cleanup skips the book instead of deadlocking with a run that's still being saved. A posting
+  already does this through its idempotency key, and a statement through its own key.
 - **A finished run can't be edited, and neither can a statement.** `ledger_app` can only add and read, and a line or an
   item can join only in the transaction that made its statement or run (`LG011`), as a posting line joins its entry.
 - **The database checks each item's shape,** for example that a matched item has both sides and no difference.

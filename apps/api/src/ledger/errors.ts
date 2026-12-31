@@ -27,6 +27,12 @@ export class PostingRefused extends Error {
   }
 }
 
+const BOOK_KEYS = new Set([
+  'idempotency_keys_book_id_fkey',
+  'statements_book_id_fkey',
+  'recon_runs_book_id_fkey',
+]);
+
 export interface ErrorLog {
   error(message: string): void;
 }
@@ -48,8 +54,9 @@ export function postingErrorCode(error: unknown, log: ErrorLog): PostingErrorCod
   // A hold can expire in the instant between the rules saying yes and the write. No lock stops a clock,
   // so this one is an honest refusal, not a missed lock, and isn't logged.
   if (error instanceof DatabaseError && error.code === 'LG006') return 'HOLD_NOT_ACTIVE';
-  // The key is the first row a posting writes, so its foreign key is what notices a book that doesn't exist.
-  if (error instanceof DatabaseError && error.constraint === 'idempotency_keys_book_id_fkey')
+  // The first row each write makes has its own key to the book: a posting's idempotency key, a statement and a
+  // run. That key is what notices a book that doesn't exist, or one the cleanup removed a moment ago.
+  if (error instanceof DatabaseError && error.constraint !== undefined && BOOK_KEYS.has(error.constraint))
     return 'BOOK_NOT_FOUND';
   const detail =
     error instanceof DatabaseError

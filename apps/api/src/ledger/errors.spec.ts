@@ -38,9 +38,18 @@ describe('postingErrorCode', () => {
     expect(logged).toHaveLength(0);
   });
 
-  it('reports a missing book as BOOK_NOT_FOUND', () => {
-    const { log } = quiet();
-    expect(postingErrorCode(dbError('23503', 'idempotency_keys_book_id_fkey'), log)).toBe('BOOK_NOT_FOUND');
+  it("reports a missing book as BOOK_NOT_FOUND, through each first row's key to the book, without logging", () => {
+    const { log, logged } = quiet();
+    for (const key of [
+      'idempotency_keys_book_id_fkey',
+      'statements_book_id_fkey',
+      'recon_runs_book_id_fkey',
+    ]) {
+      expect(postingErrorCode(dbError('23503', key), log), key).toBe('BOOK_NOT_FOUND');
+    }
+    expect(logged).toHaveLength(0);
+    // Any other foreign key is a bug, not a missing book.
+    expect(postingErrorCode(dbError('23503', 'recon_items_entry_same_book'), log)).toBe('INTERNAL');
   });
 
   it("passes a refusal's own code through", () => {

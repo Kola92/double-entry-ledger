@@ -59,7 +59,7 @@ export async function freshDatabase(label: string, migrations = MIGRATIONS): Pro
   const owner = await connect(urlFor(name));
   await migrate(owner, migrations);
   // ledger_app has no LOGIN in the migration. A test server logs it in without a password (trust
-  // authentication), the same way Kola adds the login by hand on Neon.
+  // authentication), the same way I add the login by hand on Neon.
   await owner.query('ALTER ROLE ledger_app LOGIN');
 
   const clients: Client[] = [owner];

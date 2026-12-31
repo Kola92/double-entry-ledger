@@ -92,6 +92,20 @@ describe('a statement and a run', () => {
     expect(explained).toBe(BigInt(run.ledgerTotal) - BigInt(run.bankTotal));
 
     expect(ok(await ledger.readRun(bookId, run.id)).run).toEqual(run);
+
+    // What was saved is what was returned.
+    const saved = await db.owner.query<{ seed: number; planted: unknown; closing: string; lines: number }>(
+      `SELECT seed, planted, closing_date::text AS closing,
+              (SELECT count(*)::int FROM ledger.statement_lines WHERE statement_id = s.id) AS lines
+         FROM ledger.statements s WHERE id = $1`,
+      [statement.id],
+    );
+    expect(saved.rows[0]).toEqual({
+      seed: 42,
+      planted: statement.planted,
+      closing: statement.closingDate,
+      lines: statement.lines,
+    });
     expect(logged).toEqual([]);
   });
 
@@ -371,6 +385,8 @@ describe('direct SQL on the new tables, as ledger_app', () => {
     await expectRefused(inNewRun([['missing_from_bank', entry, lineId, 500]]), '23514', shape);
     await expectRefused(inNewRun([['missing_from_ledger', entry, lineId, -500]]), '23514', shape);
     await expectRefused(inNewRun([['in_transit', entry, null, 0]]), '23514', shape);
+    await expectRefused(inNewRun([['missing_from_ledger', null, lineId, 0]]), '23514', shape);
+    await expectRefused(inNewRun([['matched', entry, null, 0]]), '23514', shape);
     await expectRefused(
       inNewRun([
         ['in_transit', entry, null, 500],
@@ -504,19 +520,89 @@ describe('direct SQL on the new tables, as ledger_app', () => {
       '23505',
       { constraint: 'journal_entries_one_bank_ref' },
     );
+  });
+
+  it('cannot choose created_xid on a statement or a run', async () => {
+    const { book, statementId } = await setup();
+    for (const statement of [
+      `INSERT INTO ledger.statements (book_id, closing_date, seed, planted, created_xid)
+       VALUES ($1, '2027-01-08', 1, '[]', '1')`,
+      `INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor, created_xid)
+       VALUES ($1, $2, '2027-01-08', 'clean', 0, 0, '1')`,
+    ]) {
+      const params = statement.includes('recon_runs') ? [book, statementId] : [book];
+      await expectRefused(db.app.query(statement, params), '42501', { message: /permission denied/ });
+    }
+  });
+
+  it('refuses a bad line number, reference, amount or run status, each by its own check', async () => {
+    const { book, statementId } = await setup();
+    const line = (lineNo: number, ref: string, amount: number | string) =>
+      inTransaction(db.app, async () => {
+        const statement = await db.app.query<{ id: string }>(
+          `INSERT INTO ledger.statements (book_id, closing_date, seed, planted) VALUES ($1, '2027-01-08', 1, '[]')
+           RETURNING id`,
+          [book],
+        );
+        await db.app.query(
+          `INSERT INTO ledger.statement_lines (book_id, statement_id, line_no, bank_ref, direction, amount_minor, value_date)
+           VALUES ($1, $2, $3, $4, 'in', $5, '2027-01-08')`,
+          [book, statement.rows[0]!.id, lineNo, ref, amount],
+        );
+      });
+    await expectRefused(line(0, 'DEP-A', 1), '23514', { constraint: 'statement_lines_line_no_check' });
+    await expectRefused(line(1, '', 1), '23514', { constraint: 'statement_lines_bank_ref_check' });
+    await expectRefused(line(1, 'X'.repeat(65), 1), '23514', {
+      constraint: 'statement_lines_bank_ref_check',
+    });
+    await expectRefused(line(1, 'DEP-A', 0), '23514', { constraint: 'statement_lines_amount_minor_check' });
+    await expectRefused(line(1, 'DEP-A', '100000000001'), '23514', {
+      constraint: 'statement_lines_amount_minor_check',
+    });
     await expectRefused(
-      db.app.query(
-        `INSERT INTO ledger.statements (book_id, closing_date, seed, planted, created_xid)
-         VALUES ($1, '2027-01-08', 1, '[]', '1')`,
-        [book],
+      inTransaction(db.app, () =>
+        db.app.query(
+          `INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+           VALUES ($1, $2, '2027-01-08', 'maybe', 0, 0)`,
+          [book, statementId],
+        ),
       ),
-      '42501',
-      { message: /permission denied/ },
+      '23514',
+      { constraint: 'recon_runs_status_check' },
     );
   });
 });
 
 describe('cleanup', () => {
+  it('skips an expired book while its run is still being saved, then removes it', async () => {
+    logged = [];
+    const ledger = service();
+    const { bookId } = await ledger.createBook({ history: true });
+    const statement = ok(await ledger.generateStatement(bookId, 11, [])).statement;
+    await db.owner.query("UPDATE ledger.books SET expires_at = now() - interval '1 second' WHERE id = $1", [
+      bookId,
+    ]);
+    // A run being saved: inserted, and its transaction still open.
+    const saving = await db.connectApp();
+    await saving.query('BEGIN');
+    await saving.query(
+      `INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+       VALUES ($1, $2, $3, 'clean', 0, 0)`,
+      [bookId, statement.id, statement.closingDate],
+    );
+    await db.owner.query("SET lock_timeout = '1s'");
+    try {
+      // The run's key to the book holds a lock on the book's row, so the cleanup skips it rather than waiting.
+      await db.owner.query('SELECT ledger.delete_expired_books()');
+      expect((await db.owner.query('SELECT 1 FROM ledger.books WHERE id = $1', [bookId])).rowCount).toBe(1);
+      await saving.query('COMMIT');
+      await db.owner.query('SELECT ledger.delete_expired_books()');
+      expect((await db.owner.query('SELECT 1 FROM ledger.books WHERE id = $1', [bookId])).rowCount).toBe(0);
+    } finally {
+      await db.owner.query('RESET lock_timeout');
+    }
+  });
+
   it('leaves nothing of an expired book in any table that has a book_id, read from the catalog', async () => {
     logged = [];
     const ledger = service();

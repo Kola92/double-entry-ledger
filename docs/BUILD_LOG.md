@@ -258,11 +258,27 @@ and in New York time.
 from cash to a wallet straight into the database, it still showed up as missing from the bank. Picking deposits and
 payouts by kind would have hidden it.
 
-**What I broke.** I broke 25 things: the calendar, the matcher's rules, the date handling, the cleanup and each new
-constraint and trigger. 24 failed a test. The one that survives is removing the check inside the matcher that the
-differences add up. That check guards against a bug in the matcher itself, and with the rest of the matcher correct there's
-nothing for it to catch. When I also broke how duplicates are counted, the tests caught it.
+**What I broke, and what a second look found.** I broke 25 things first: the calendar, the matcher's rules, the date
+handling, the cleanup and each new constraint and trigger. 24 failed a test. The one that survived is removing the check
+inside the matcher that the differences add up, which only fires if the matcher itself is wrong.
 
-Before running them, I found four constraints with no test at all: a line number used twice on one statement, a line on
-another book's statement, an item naming a line from another statement, and an item on another book's run. They have
-tests now.
+That wasn't enough. Another 21 breaks still passed every test. The worst was the meaning of "clean" itself: if an item
+still in transit had turned the status to "breaks", nothing would have noticed. Others were in the statement generator,
+which I hadn't broken at all: ignoring the seed, always settling on the same day, planting a NGN 500 charge, or giving a
+line to a movement dated after closing. Each now has a test, and each of the 21 fails it. My lesson: a test that only
+compares two of my own parts can't show that either is right, so each needs checking against fixed values too.
+
+**The cleanup race I didn't see.** The expired-book cleanup skips a book only when something has locked the book's row.
+A posting does that through its idempotency key. A reconciliation run didn't: it pointed at its statement, not the book.
+So a run being saved while its book expired could deadlock with the cleanup. A run now has its own key to the book, which
+locks the row first, and a test holds a run open while the cleanup runs: the book is skipped, then removed once the run
+commits.
+
+**One rule, written once.** The SQL that turns a time into a Lagos date was written three times: for each movement's date,
+the statement's closing date and Corner Shop's "today". Only the first had a test. Now there's one helper, and the test
+for 23:30 UTC covers all three. Between midnight and 1 a.m. in Lagos the UTC date is still yesterday, so a statement made
+then would have closed a day early.
+
+Before running any of them, I found four constraints with no test at all: a line number used twice on one statement, a
+line on another book's statement, an item naming a line from another statement, and an item on another book's run. They
+have tests now.

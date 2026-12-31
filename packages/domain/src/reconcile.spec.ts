@@ -142,6 +142,21 @@ describe('the matcher, case by case', () => {
     expect(types([ours({ amount: 0n })], [])).toEqual([]);
   });
 
+  it('counts an item still in transit as clean', () => {
+    const result = reconcile([ours({ date: FRI })], [], MON);
+    expect(result.items.map((item) => item.type)).toEqual(['IN_TRANSIT']);
+    expect(result.status).toBe('clean');
+    expect(reconcile([ours({ date: FRI })], [], TUE).status).toBe('breaks');
+  });
+
+  it('lists unknown references the same way whatever order the bank sent them in', () => {
+    const first = bank({ id: 'l1', bankRef: 'ZZZ' });
+    const second = bank({ id: 'l2', bankRef: 'AAA' });
+    const forward = reconcile([], [first, second], '2027-01-08').items;
+    expect(reconcile([], [second, first], '2027-01-08').items).toEqual(forward);
+    expect(forward.map((item) => item.lineId)).toEqual(['l2', 'l1']);
+  });
+
   it('refuses two movements with one reference', () => {
     expect(() => reconcile([ours(), ours({ entryId: 'e2' })], [], '2027-01-08')).toThrow(
       'two movements share reference A',
@@ -212,6 +227,75 @@ describe('the generator against the matcher', () => {
       for (const line of lines) expect(line.date <= closingDate).toBe(true);
     }
     expect(runs).toBe(1_200);
+  });
+
+  it('plants a wrong amount as two swapped digits, and the bank charge as NGN 50 out', () => {
+    const closingDate = '2027-01-08';
+    const generated = generateStatement({
+      movements: [ours({ amount: 12_345n, date: MON })],
+      closingDate,
+      seed: 4,
+      breaks: ['WRONG_AMOUNT', 'MISSING_FROM_LEDGER'],
+    });
+    if (!generated.ok) throw new Error(generated.code);
+    expect(generated.value.lines.map((line) => line.amount).sort((a, b) => (a < b ? -1 : 1))).toEqual([
+      -5_000n,
+      12_354n,
+    ]);
+    expect(generated.value.lines.find((line) => line.amount === -5_000n)!.bankRef).toMatch(/^CHG-/);
+  });
+
+  it('uses the seed: over 60 seeds, either of two old movements can be picked, and lines settle on either day', () => {
+    const closingDate = '2027-01-08';
+    const movements = [
+      ours({ entryId: 'e1', bankRef: 'A', date: MON }),
+      ours({ entryId: 'e2', bankRef: 'B', date: TUE }),
+    ];
+    const picked = new Set<string | null>();
+    const settled = new Set<string>();
+    for (let seed = 1; seed <= 60; seed++) {
+      const missing = generateStatement({ movements, closingDate, seed, breaks: ['MISSING_FROM_BANK'] });
+      if (!missing.ok) throw new Error(missing.code);
+      picked.add(missing.value.planted[0]!.entryId);
+      const none = generateStatement({ movements, closingDate, seed, breaks: [] });
+      if (!none.ok) throw new Error(none.code);
+      for (const line of none.value.lines) settled.add(`${line.bankRef} ${line.date}`);
+    }
+    expect([...picked].sort()).toEqual(['e1', 'e2']);
+    // Each movement settles on its own day for some seeds and the next working day for others.
+    expect([...settled].sort()).toEqual([`A ${MON}`, `A ${TUE}`, `B ${TUE}`, `B ${WED}`]);
+  });
+
+  it('fills in transit first, so the one recent movement is always the one in transit', () => {
+    const closingDate = '2027-01-08';
+    // One movement 4 working days old, and one from the day before closing: 1 working day old.
+    const movements = [
+      ours({ entryId: 'old', bankRef: 'A', date: MON }),
+      ours({ entryId: 'recent', bankRef: 'B', date: THU }),
+    ];
+    for (let seed = 1; seed <= 60; seed++) {
+      const generated = generateStatement({
+        movements,
+        closingDate,
+        seed,
+        breaks: ['DUPLICATE_AT_BANK', 'IN_TRANSIT'],
+      });
+      if (!generated.ok) throw new Error(`seed ${seed}: ${generated.code}`);
+      expect(
+        generated.value.planted.find((item) => item.type === 'IN_TRANSIT')!.entryId,
+        `seed ${seed}`,
+      ).toBe('recent');
+    }
+  });
+
+  it('writes no line for a movement dated after closing', () => {
+    const generated = generateStatement({
+      movements: [ours({ date: '2027-01-11' })],
+      closingDate: '2027-01-08',
+      seed: 1,
+      breaks: [],
+    });
+    expect(generated).toEqual({ ok: true, value: { lines: [], planted: [] } });
   });
 
   it('refuses to plant breaks it has no movement for', () => {
