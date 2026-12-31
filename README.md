@@ -5,8 +5,7 @@ out, history is never edited, and the books are checked against a bank statement
 
 **Status: in progress, step 5 of 10.** The ledger's rules exist as tested pure functions, the database enforces them too,
 and deposits, transfers, payouts, holds, captures, releases and reversals post with row locks and safe retries. There are
-no HTTP routes yet. This README says
-what exists today, and grows with each step.
+no HTTP routes yet. This README says what exists today, and grows with each step.
 
 ## What it will show
 

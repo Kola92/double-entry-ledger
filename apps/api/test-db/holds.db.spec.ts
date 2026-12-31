@@ -508,3 +508,98 @@ describe('cleanup', () => {
     expect(logged).toEqual([]);
   });
 });
+
+describe('the balance read and the receipts', () => {
+  it('reports no connection as BUSY, and a missing grant as INTERNAL, both logged', async () => {
+    logged = [];
+    const ledger = service();
+    const { bookId } = await ledger.createBook();
+
+    const closed = createPool({ connectionString: db.appUrl, max: 1 });
+    await closed.end();
+    const cut = new PostingService(closed, { log: { error: (message) => logged.push(message) } });
+    expect(await cut.accounts(bookId)).toEqual({ ok: false, code: 'BUSY' });
+    expect(logged.filter((line) => line.startsWith('no database connection'))).toHaveLength(1);
+
+    // Retrying can't fix a missing grant, so it must not be reported as BUSY.
+    logged = [];
+    await db.owner.query('REVOKE SELECT ON ledger.holds FROM ledger_app');
+    try {
+      expect(await ledger.accounts(bookId)).toEqual({ ok: false, code: 'INTERNAL' });
+    } finally {
+      await db.owner.query('GRANT SELECT ON ledger.holds TO ledger_app');
+    }
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatch(/permission denied/);
+    expect((await ledger.accounts(bookId)).ok).toBe(true);
+  });
+
+  it('shows nothing held after a capture and after a release', async () => {
+    logged = [];
+    const ledger = service();
+    const { bookId, accounts } = await ledger.createBook();
+    const held = async () => {
+      const read = await ledger.accounts(bookId);
+      if (!read.ok) throw new Error(read.code);
+      return read.accounts.find((account) => account.id === accounts.ada);
+    };
+    const first = idOf(
+      await ledger.placeHold(bookId, 'h1', accounts.ada, accounts.bola, NGN(5_000), HOUR),
+      'holdId',
+    );
+    expect((await ledger.captureHold(bookId, 'c', first, NGN(3_000))).ok).toBe(true);
+    expect(await held()).toMatchObject({ posted: '1700000', held: '0', available: '1700000' });
+    const second = idOf(
+      await ledger.placeHold(bookId, 'h2', accounts.ada, accounts.bola, NGN(2_000), HOUR),
+      'holdId',
+    );
+    expect(await held()).toMatchObject({ held: '200000', available: '1500000' });
+    expect((await ledger.releaseHold(bookId, 'r', second)).ok).toBe(true);
+    expect(await held()).toMatchObject({ posted: '1700000', held: '0', available: '1700000' });
+  });
+
+  it('gives the right amount on hold, capture, release and reversal receipts', async () => {
+    logged = [];
+    const ledger = service();
+    const { bookId, accounts } = await ledger.createBook();
+    const amount = (outcome: PostingOutcome) => (outcome.ok ? outcome.receipt.amount : outcome.code);
+
+    const placed = await ledger.placeHold(bookId, 'h1', accounts.ada, accounts.bola, NGN(5_000), HOUR);
+    expect(amount(placed)).toBe('500000');
+    expect(amount(await ledger.captureHold(bookId, 'c', idOf(placed, 'holdId'), NGN(3_000)))).toBe('300000');
+    const other = idOf(
+      await ledger.placeHold(bookId, 'h2', accounts.ada, accounts.bola, NGN(700), HOUR),
+      'holdId',
+    );
+    expect(amount(await ledger.releaseHold(bookId, 'r', other))).toBe('70000');
+    const transfer = idOf(
+      await ledger.transfer(bookId, 't', accounts.ada, accounts.bola, NGN(1_000)),
+      'entryId',
+    );
+    expect(amount(await ledger.reverse(bookId, 'v', transfer))).toBe('100000');
+  });
+
+  it('refuses a hold or a release when the database and the rules disagree about held money', async () => {
+    logged = [];
+    const ledger = service();
+    const { bookId, accounts } = await ledger.createBook();
+    const hold = idOf(
+      await ledger.placeHold(bookId, 'h1', accounts.ada, accounts.bola, NGN(1_000), HOUR),
+      'holdId',
+    );
+    // Without the trigger, placing or releasing a hold no longer moves held_minor, so the two disagree.
+    await db.owner.query('ALTER TABLE ledger.holds DISABLE TRIGGER holds_apply');
+    try {
+      expect(await ledger.placeHold(bookId, 'h2', accounts.ada, accounts.bola, NGN(1), HOUR)).toEqual({
+        ok: false,
+        code: 'INTERNAL',
+      });
+      expect(await ledger.releaseHold(bookId, 'r', hold)).toEqual({ ok: false, code: 'INTERNAL' });
+    } finally {
+      await db.owner.query('ALTER TABLE ledger.holds ENABLE TRIGGER holds_apply');
+    }
+    expect(logged).toHaveLength(2);
+    expect(logged.every((line) => /the database holds .* kobo, the rules say/.test(line))).toBe(true);
+    expect(await holdState(hold)).toBe('active');
+  });
+});

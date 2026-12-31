@@ -200,6 +200,8 @@ Date: 30 Dec 2026. Status: accepted.
   7 kobo. The books still balanced, but they told a false story, and history can't be edited afterwards.
 - **Traded away:** three more checks at commit, and one more column on entries.
 - **Breaks if it changes:** the checks fire on entries, lines and holds. Drop the one on lines, and the app could run the
-  checks early with `SET CONSTRAINTS ALL IMMEDIATE`, then add lines after them. Each check on holds and lines has a test that fails without it. The two on entries back them up, and removing one alone changes nothing, because an entry with no lines is already refused.
+  checks early with `SET CONSTRAINTS ALL IMMEDIATE`, then add lines after them. Each check on holds and lines has a test
+  that fails without it. The two on entries back them up, and removing one alone changes nothing, because an entry with
+  no lines is already refused.
 
 The cleanup function is replaced in the same migration: entries now point at holds, so entries are deleted first.

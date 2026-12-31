@@ -317,8 +317,8 @@ export class PostingService {
    */
   async accounts(bookId: string): Promise<BalancesOutcome> {
     if (!UUID.test(bookId)) return { ok: false, code: 'BOOK_NOT_FOUND' };
-    try {
-      const { rows } = await this.pool.query<{
+    return this.read(async (client) => {
+      const { rows } = await client.query<{
         live: boolean;
         id: string | null;
         name: string;
@@ -342,8 +342,8 @@ export class PostingService {
           ORDER BY a.id`,
         [bookId],
       );
-      if (!rows[0]) return { ok: false, code: 'BOOK_NOT_FOUND' };
-      if (!rows[0].live) return { ok: false, code: 'BOOK_EXPIRED' };
+      if (!rows[0]) throw new PostingRefused('BOOK_NOT_FOUND');
+      if (!rows[0].live) throw new PostingRefused('BOOK_EXPIRED');
       return {
         ok: true,
         accounts: rows.flatMap((row) =>
@@ -361,10 +361,7 @@ export class PostingService {
             : [],
         ),
       };
-    } catch (error) {
-      this.log.error(`reading balances failed: ${error instanceof Error ? error.message : 'unknown error'}`);
-      return { ok: false, code: 'BUSY' };
-    }
+    });
   }
 
   /**
@@ -455,6 +452,39 @@ export class PostingService {
     });
   }
 
+  /**
+   * A connection from the pool, or null when there is none. A full pool, or a database that can't be
+   * reached, means nothing was written, so the caller is told BUSY and can try again. Any failure to get
+   * a connection counts, so nothing depends on pg's message text.
+   */
+  private async connect(): Promise<PoolClient | null> {
+    try {
+      return await this.pool.connect();
+    } catch (error) {
+      this.log.error(`no database connection: ${error instanceof Error ? error.message : 'unknown error'}`);
+      return null;
+    }
+  }
+
+  /**
+   * A read with no key and no transaction, with the same two steps as `run`: no connection is BUSY, and
+   * once connected, every error goes through postingErrorCode. A missing grant or a broken query is then
+   * INTERNAL and logged, not BUSY, which would have the caller retry something that can never work.
+   */
+  private async read<T extends { ok: true }>(
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T | { ok: false; code: PostingErrorCode }> {
+    const client = await this.connect();
+    if (!client) return { ok: false, code: 'BUSY' };
+    try {
+      return await work(client);
+    } catch (error) {
+      return { ok: false, code: postingErrorCode(error, this.log) };
+    } finally {
+      client.release();
+    }
+  }
+
   /** Checks that cost nothing, before a connection is taken. A bad key can't fill the log this way. */
   private refuseBadInput(
     bookId: string,
@@ -473,17 +503,8 @@ export class PostingService {
   private async run(bookId: string, key: string, operation: Operation, plan: Plan): Promise<PostingOutcome> {
     const hash = requestHash(operation);
 
-    // A full pool, or a database that can't be reached, means nothing was written. Saying BUSY lets the
-    // caller try again. Any failure to get a connection counts, so nothing depends on pg's message text.
-    let client: PoolClient;
-    try {
-      client = await this.pool.connect();
-    } catch (error) {
-      this.log.error(
-        `no database connection for a posting: ${error instanceof Error ? error.message : 'unknown error'}`,
-      );
-      return { ok: false, code: 'BUSY' };
-    }
+    const client = await this.connect();
+    if (!client) return { ok: false, code: 'BUSY' };
     // Set when the connection itself has failed, so it's thrown away instead of going back to the pool.
     let broken = false;
     try {
