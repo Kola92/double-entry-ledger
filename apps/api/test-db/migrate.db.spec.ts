@@ -28,6 +28,7 @@ describe('the migration runner', () => {
     expect(rows.map((row) => row.name)).toEqual([
       '0001_ledger_schema.sql',
       '0002_capture_and_reversal_checks.sql',
+      '0003_bank_statements_and_reconciliation.sql',
     ]);
     expect(rows[0]?.checksum).toMatch(/^[0-9a-f]{64}$/);
     const who = await db.owner.query<{ superuser: string }>(
@@ -40,7 +41,11 @@ describe('the migration runner', () => {
     const result = await migrate(db.owner, MIGRATIONS);
     expect(result).toEqual({
       applied: [],
-      alreadyApplied: ['0001_ledger_schema.sql', '0002_capture_and_reversal_checks.sql'],
+      alreadyApplied: [
+        '0001_ledger_schema.sql',
+        '0002_capture_and_reversal_checks.sql',
+        '0003_bank_statements_and_reconciliation.sql',
+      ],
     });
   });
 

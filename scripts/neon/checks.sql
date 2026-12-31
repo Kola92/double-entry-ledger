@@ -296,6 +296,32 @@ SELECT pg_temp.attempt(34, 'Reverse NGN 10 with 7 kobo', 'LG010', 'does not mirr
      UNION ALL SELECT pg_temp.id('book'), id, pg_temp.id('ada'), 'credit'::ledger.side, 7 FROM e$b$,
   $s$INSERT INTO pg_temp.ids VALUES ('original', pg_temp.transfer('ada', 'bola', 1000))$s$);
 
+-- Migration 0003: one reference per entry in a book, runs that can't be edited, and the shape of an item.
+SELECT pg_temp.attempt(35, 'Use one bank reference twice in a book', '23505', 'journal_entries_one_bank_ref',
+  $b$INSERT INTO ledger.journal_entries (book_id, kind, bank_ref)
+     VALUES (pg_temp.id('book'), 'deposit', 'DEP-NEONCHECK'), (pg_temp.id('book'), 'deposit', 'DEP-NEONCHECK')$b$);
+SELECT pg_temp.attempt(36, 'Edit a finished reconciliation run', '42501', 'permission denied',
+  $b$UPDATE ledger.recon_runs SET status = 'breaks' WHERE id = pg_temp.id('run')$b$,
+  $s$WITH s AS (INSERT INTO ledger.statements (book_id, closing_date, seed, planted)
+                VALUES (pg_temp.id('book'), current_date, 1, '[]') RETURNING id),
+          r AS (INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+                SELECT pg_temp.id('book'), id, current_date, 'clean', 0, 0 FROM s RETURNING id)
+     INSERT INTO pg_temp.ids SELECT 'run', id FROM r$s$);
+SELECT pg_temp.attempt(37, 'Save a matched item with a difference', '23514', 'recon_items_shape',
+  $b$INSERT INTO ledger.recon_items (book_id, statement_id, run_id, type, entry_id, statement_line_id, difference_minor)
+     VALUES (pg_temp.id('book'), pg_temp.id('statement'), pg_temp.id('run'), 'matched', pg_temp.id('entry'),
+             pg_temp.id('line'), 5)$b$,
+  $s$WITH s AS (INSERT INTO ledger.statements (book_id, closing_date, seed, planted)
+                VALUES (pg_temp.id('book'), current_date, 1, '[]') RETURNING id),
+          l AS (INSERT INTO ledger.statement_lines
+                  (book_id, statement_id, line_no, bank_ref, direction, amount_minor, value_date)
+                SELECT pg_temp.id('book'), id, 1, 'DEP-NEONCHECK', 'in', 1000, current_date FROM s RETURNING id),
+          r AS (INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+                SELECT pg_temp.id('book'), id, current_date, 'clean', 0, 0 FROM s RETURNING id)
+     INSERT INTO pg_temp.ids
+     SELECT 'statement', id FROM s UNION ALL SELECT 'line', id FROM l UNION ALL SELECT 'run', id FROM r
+     UNION ALL SELECT 'entry', pg_temp.transfer('ada', 'bola', 100)$s$);
+
 -- The roles as Neon made them.
 INSERT INTO results VALUES (31, 'ledger_app has no login', 'false',
   (SELECT rolcanlogin::text FROM pg_roles WHERE rolname = 'ledger_app'),

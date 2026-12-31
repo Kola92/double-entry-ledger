@@ -55,7 +55,7 @@ jobs:
         run: |
           npm run -s migrate -w @ledger/api | tee first.txt
           npm run -s migrate -w @ledger/api | tee second.txt
-          grep -qx 'applied: 0001_ledger_schema.sql, 0002_capture_and_reversal_checks.sql' first.txt
+          grep -qx 'applied: 0001_ledger_schema.sql, 0002_capture_and_reversal_checks.sql, 0003_bank_statements_and_reconciliation.sql' first.txt
           grep -qx 'applied: none' second.txt
       # Keep this before test:db. Roles belong to the whole server, and the database tests give the shared
       # ledger_app role a login, so after them the script's "ledger_app has no login" check would fail.
@@ -66,6 +66,17 @@ jobs:
           node scripts/run-neon-check.mjs
       - run: npm run test:json
       - run: npm run test:db:json
+      # Dates must not depend on the machine's time zone. The runner is on UTC, so both suites run again in
+      # Lagos time, ahead of UTC, and New York time, behind it. A date read through a JavaScript Date would
+      # move by a day in one of them.
+      - name: Both suites in Lagos time
+        run: npm test && npm run test:db
+        env:
+          TZ: Africa/Lagos
+      - name: Both suites in New York time
+        run: npm test && npm run test:db
+        env:
+          TZ: America/New_York
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: results-linux

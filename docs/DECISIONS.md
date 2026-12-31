@@ -205,3 +205,44 @@ Date: 30 Dec 2026. Status: accepted.
   no lines is already refused.
 
 The cleanup function is replaced in the same migration: entries now point at holds, so entries are deleted first.
+
+## ADR-006: Reconciling against a pretend bank statement
+
+Date: 31 Dec 2026. Status: accepted.
+
+**Decision.** A demo book can make pretend bank statements with mistakes planted in them, and reconcile against them.
+The matcher in `packages/domain` pairs our movements with the bank's lines by reference only. Migration `0003` stores
+statements, their lines, runs and the items of each run.
+
+- **History comes from a third wallet, Corner Shop,** with 12 deposits and payouts backdated over the last 10 working
+  days. "Missing" and "late" need movements that are days old, and a new book is minutes old. Ada and Bola don't change,
+  so the races still start from exactly NGN 20,000. Agreed with Kola on 31 Dec.
+- **Money the bank shows going the other way is a wrong amount,** not a seventh kind of break. Amounts are compared
+  signed, so +1,000 and -1,000 differ by 2,000. Agreed with Kola on 31 Dec.
+- **A movement is an entry's net effect on cash at bank, whatever its kind.** A "transfer" written straight into the
+  database that touched the bank still shows up. This replaces ADR-002's "only deposits and payouts are reconciled".
+- **Every item has a difference, ours minus the bank's, and they add up to our total minus the bank's.** Every kobo of
+  the gap is explained, or there's a bug. The matcher throws if they don't, and its tests check it on 1,200 statements.
+- **An entry with no reference never matches,** however recent. Matching by amount and date was turned down: two
+  customers paying NGN 5,000 on one day would be paired at random.
+- **One more table than the design: `statements`.** Each one needs its closing date, seed and the list of what was
+  planted, which the matcher never reads.
+- **Lines carry their place on the statement, `line_no`.** The planted list is written with the statement, before the
+  lines have ids, so it names them by number. The matcher also breaks ties between copies by it.
+- **`in` and `out`, not debit and credit.** A bank prints a deposit as a credit, but on our cash account it's a debit.
+- **One bank reference per entry in a book,** as a unique index. Two entries sharing one couldn't be told apart.
+- **A finished run can't be edited, and neither can a statement.** `ledger_app` can only add and read, and a line or an
+  item can join only in the transaction that made its statement or run (`LG011`), as a posting line joins its entry.
+- **The database checks each item's shape,** for example that a matched item has both sides and no difference.
+- **Not checked by the database: that the differences add up.** The matcher and its tests do that. A third copy of the
+  same rule in SQL was turned down.
+
+- **Solves:** the ledger can balance perfectly and still be wrong about the outside world. This is the only part that
+  checks it against someone else's record.
+- **Traded away:** four tables and a cleanup that deletes from four more. Public holidays and fixing breaks from the
+  screen are out of scope.
+- **Breaks if it changes:** dates are `YYYY-MM-DD` strings everywhere, read with `::text` and taken in Lagos time. `pg`
+  turns a `date` into a JavaScript `Date` at local midnight, and 23:30 UTC on the 4th is already the 5th in Lagos.
+
+The cleanup function is replaced again: the four new tables are deleted first. Its test now reads every table with a
+`book_id` column from the catalog, so a table added later can't be forgotten.
