@@ -34,7 +34,10 @@ const posting: Posting = {
 
 describe('writeEntry', () => {
   it('accepts lines whose stored balance matches the rules', async () => {
-    await expect(writeEntry(fakeClient('900'), 'b1', posting)).resolves.toBe('e1');
+    const written = await writeEntry(fakeClient('900'), 'b1', posting);
+    expect(written.id).toBe('e1');
+    // A payout touches cash at bank, so it gets a reference the statement can find it by.
+    expect(written.bankRef).toMatch(/^PAY-[0-9A-HJKMNP-TV-Z]{10}$/);
   });
 
   it('throws when the database and the rules disagree about a balance', async () => {

@@ -1,7 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  BREAK_TYPES,
   CURRENCY,
   captureHold,
+  generateStatement as makeStatement,
+  isCalendarDate,
+  reconcile as matchStatement,
+  workingDaysBefore,
+  type BankLine,
+  type BreakType,
+  type CalendarDate,
+  type ItemType,
+  type Movement,
   deposit,
   payout,
   placeHold,
@@ -33,6 +43,8 @@ export interface Receipt {
   entryId: string | null;
   /** The hold it placed, captured or released. Null for the other operations. */
   holdId: string | null;
+  /** The reference the bank will show for this entry. Only entries that move money at the bank have one. */
+  bankRef: string | null;
   /** Each touched account straight after the posting, in account id order. Amounts are kobo, as strings. */
   accounts: { id: string; posted: string; held: string }[];
 }
@@ -55,8 +67,59 @@ export interface NewBook {
   bookId: string;
   /** Shown once. Only its SHA-256 is stored. */
   token: string;
-  accounts: { cash: string; ada: string; bola: string };
+  /** Corner Shop only in a book made with history. */
+  accounts: { cash: string; ada: string; bola: string; cornerShop: string | null };
 }
+
+export interface Statement {
+  id: string;
+  closingDate: CalendarDate;
+  lines: number;
+  /** What was planted. The matcher never reads it. Lines are named by their place on the statement. */
+  planted: { type: BreakType; entryId: string | null; lineNo: number | null }[];
+}
+
+export type StatementOutcome = { ok: true; statement: Statement } | { ok: false; code: PostingErrorCode };
+
+export interface RunItem {
+  type: ItemType;
+  entryId: string | null;
+  lineId: string | null;
+  /** Ours minus the bank's, kobo as a string. */
+  difference: string;
+}
+
+export interface Run {
+  id: string;
+  statementId: string;
+  asOf: CalendarDate;
+  status: 'clean' | 'breaks';
+  ledgerTotal: string;
+  bankTotal: string;
+  items: RunItem[];
+}
+
+export type RunOutcome = { ok: true; run: Run } | { ok: false; code: PostingErrorCode };
+
+/**
+ * Corner Shop's history, oldest first: working days before today, the kind, and the amount in kobo. It gives
+ * the matcher movements old enough to be late or missing. Ada and Bola aren't touched, so every race still
+ * starts from exactly NGN 20,000. The shop's balance never goes below zero along the way.
+ */
+const HISTORY: [bigint, 'deposit' | 'payout', bigint][] = [
+  [10n, 'deposit', 4_500_000n],
+  [9n, 'payout', 750_000n],
+  [8n, 'deposit', 1_230_000n],
+  [8n, 'payout', 412_500n],
+  [7n, 'deposit', 2_675_000n],
+  [6n, 'payout', 1_890_000n],
+  [5n, 'deposit', 864_200n],
+  [4n, 'payout', 1_003_400n],
+  [4n, 'deposit', 3_120_000n],
+  [3n, 'payout', 2_250_000n],
+  [2n, 'deposit', 745_500n],
+  [1n, 'payout', 1_318_900n],
+];
 
 /** The points a test can pause a posting at, in the order a posting reaches them. */
 export type PostingStep = 'key-claimed' | 'prepared' | 'balances-locked' | 'decided';
@@ -223,8 +286,8 @@ export class PostingService {
           holdId,
           amount.toString(),
         ]);
-        const entryId = await writeEntry(client, bookId, decided.value.posting, { holdId });
-        return receipt(operation, amount, entryId, holdId, decided.value.posting.accounts);
+        const written = await writeEntry(client, bookId, decided.value.posting, { holdId });
+        return receipt(operation, amount, written, holdId, decided.value.posting.accounts);
       },
     });
   }
@@ -368,7 +431,7 @@ export class PostingService {
    * Makes a demo book: cash at bank, Ada and Bola, with Ada on NGN 20,000. Expired books are cleaned up
    * first, in their own transaction. A failed cleanup is logged and the new book is made anyway.
    */
-  async createBook(): Promise<NewBook> {
+  async createBook(options: { history?: boolean } = {}): Promise<NewBook> {
     await this.cleanUpExpiredBooks();
     const token = randomBytes(32).toString('base64url');
     const tokenHash = createHash('sha256').update(token).digest('hex');
@@ -397,14 +460,247 @@ export class PostingService {
       );
       if (!starting.ok) throw new Error(`the starting deposit was refused: ${starting.code}`);
       await writeEntry(client, bookId, starting.value);
+      const cornerShop = options.history ? await this.writeHistory(client, bookId, starting.value) : null;
       await client.query('COMMIT');
-      return { bookId, token, accounts: { cash, ada, bola } };
+      return { bookId, token, accounts: { cash, ada, bola, cornerShop } };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Corner Shop and its backdated deposits and payouts, in the book's own transaction. Each goes through the
+   * same rules and the same writeEntry as any posting. Dates come from the database's clock in Lagos, so none
+   * is ever in the future.
+   */
+  private async writeHistory(client: PoolClient, bookId: string, starting: Posting): Promise<string> {
+    const { rows } = await client.query<{ id: string; today: string }>(
+      `INSERT INTO ledger.accounts (book_id, name, type) VALUES ($1, 'Corner Shop', 'wallet')
+       RETURNING id, (clock_timestamp() AT TIME ZONE 'Africa/Lagos')::date::text AS today`,
+      [bookId],
+    );
+    const shopId = rows[0]!.id;
+    let cash = starting.accounts.find((account) => account.type === 'cash_at_bank')!;
+    let shop: Account = { id: shopId, type: 'wallet', posted: 0n, held: 0n };
+    for (const [daysBack, kind, amount] of HISTORY) {
+      const decided = kind === 'deposit' ? deposit(cash, shop, amount) : payout(shop, cash, amount);
+      if (!decided.ok) throw new Error(`Corner Shop's history was refused: ${decided.code}`);
+      const effectiveDate = workingDaysBefore(rows[0]!.today, daysBack);
+      await writeEntry(client, bookId, decided.value, { effectiveDate });
+      cash = decided.value.accounts.find((account) => account.id === cash.id)!;
+      shop = decided.value.accounts.find((account) => account.id === shopId)!;
+    }
+    return shopId;
+  }
+
+  /**
+   * A pretend bank statement for the book, closing on today's Lagos date by the database's clock, with the
+   * chosen breaks planted. The same history, seed and breaks give the same statement.
+   */
+  generateStatement(bookId: string, seed: number, breaks: readonly BreakType[]): Promise<StatementOutcome> {
+    if (!UUID.test(bookId)) return Promise.resolve({ ok: false, code: 'BOOK_NOT_FOUND' });
+    // `% 1` rather than Number.isInteger, which the money lint rule bans here.
+    if (typeof seed !== 'number' || seed % 1 !== 0 || seed < 0 || seed > 2_147_483_647) {
+      return Promise.resolve({ ok: false, code: 'INVALID_SEED' });
+    }
+    const known = new Set<string>(BREAK_TYPES);
+    if (!breaks.every((type) => known.has(type)) || new Set(breaks).size !== breaks.length) {
+      return Promise.resolve({ ok: false, code: 'INVALID_BREAKS' });
+    }
+    return this.transaction(async (client): Promise<StatementOutcome> => {
+      await liveBook(client, bookId);
+      const today = await client.query<{ today: string }>(
+        "SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lagos')::date::text AS today",
+      );
+      const closingDate = today.rows[0]!.today;
+      const made = makeStatement({
+        movements: await readMovements(client, bookId),
+        closingDate,
+        seed,
+        breaks,
+      });
+      if (!made.ok) throw new PostingRefused(made.code);
+      const lineNo = (id: string | null): number | null => (id === null ? null : lineNumber(id));
+      const planted = made.value.planted.map((item) => ({
+        type: item.type,
+        entryId: item.entryId,
+        lineNo: lineNo(item.lineId),
+      }));
+      const statement = await client.query<{ id: string }>(
+        `INSERT INTO ledger.statements (book_id, closing_date, seed, planted) VALUES ($1, $2, $3, $4) RETURNING id`,
+        [bookId, closingDate, seed, JSON.stringify(planted)],
+      );
+      const statementId = statement.rows[0]!.id;
+      const lines = made.value.lines;
+      await client.query(
+        `INSERT INTO ledger.statement_lines
+           (book_id, statement_id, line_no, bank_ref, direction, amount_minor, value_date)
+         SELECT $1, $2, line_no, bank_ref, direction::ledger.bank_direction, amount_minor::bigint, value_date::date
+           FROM unnest($3::int[], $4::text[], $5::text[], $6::text[], $7::text[])
+                AS l(line_no, bank_ref, direction, amount_minor, value_date)`,
+        [
+          bookId,
+          statementId,
+          lines.map((line) => lineNumber(line.id)),
+          lines.map((line) => line.bankRef),
+          lines.map((line) => (line.amount > 0n ? 'in' : 'out')),
+          lines.map((line) => (line.amount > 0n ? line.amount : -line.amount).toString()),
+          lines.map((line) => line.date),
+        ],
+      );
+      return { ok: true, statement: { id: statementId, closingDate, lines: lines.length, planted } };
+    });
+  }
+
+  /**
+   * Matches the book against one of its statements as of a date, by default the statement's closing date,
+   * and saves the run. A repeat only adds another run, so there is no idempotency key: nothing moves money.
+   * Both totals come from the rows the matcher was given, never from posted_minor.
+   */
+  reconcile(bookId: string, statementId: string, asOf?: string): Promise<RunOutcome> {
+    if (!UUID.test(bookId)) return Promise.resolve({ ok: false, code: 'BOOK_NOT_FOUND' });
+    if (!UUID.test(statementId)) return Promise.resolve({ ok: false, code: 'STATEMENT_NOT_FOUND' });
+    if (asOf !== undefined && !isCalendarDate(asOf))
+      return Promise.resolve({ ok: false, code: 'INVALID_AS_OF' });
+    return this.transaction(async (client): Promise<RunOutcome> => {
+      await liveBook(client, bookId);
+      const statement = await client.query<{ closing_date: string }>(
+        'SELECT closing_date::text FROM ledger.statements WHERE book_id = $1 AND id = $2',
+        [bookId, statementId],
+      );
+      if (!statement.rows[0]) throw new PostingRefused('STATEMENT_NOT_FOUND');
+      const closingDate = statement.rows[0].closing_date;
+      const date = asOf ?? closingDate;
+      // The statement says nothing about days after it closed.
+      if (date > closingDate) throw new PostingRefused('INVALID_AS_OF');
+
+      const stored = await client.query<{
+        id: string;
+        line_no: number;
+        bank_ref: string;
+        direction: 'in' | 'out';
+        amount_minor: string;
+        value_date: string;
+      }>(
+        `SELECT id, line_no, bank_ref, direction, amount_minor, value_date::text
+           FROM ledger.statement_lines WHERE book_id = $1 AND statement_id = $2`,
+        [bookId, statementId],
+      );
+      const lineIds = new Map<string, string>();
+      const lines: BankLine[] = stored.rows.map((row) => {
+        const id = lineLabel(row.line_no);
+        lineIds.set(id, row.id);
+        const amount = BigInt(row.amount_minor);
+        return {
+          id,
+          bankRef: row.bank_ref,
+          amount: row.direction === 'in' ? amount : -amount,
+          date: row.value_date,
+        };
+      });
+      const result = matchStatement(await readMovements(client, bookId), lines, date);
+
+      const run = await client.query<{ id: string }>(
+        `INSERT INTO ledger.recon_runs (book_id, statement_id, as_of, status, ledger_total_minor, bank_total_minor)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [
+          bookId,
+          statementId,
+          date,
+          result.status,
+          result.ledgerTotal.toString(),
+          result.bankTotal.toString(),
+        ],
+      );
+      const runId = run.rows[0]!.id;
+      const items = result.items.map((item) => ({
+        type: item.type,
+        entryId: item.entryId,
+        lineId: item.lineId === null ? null : lineIds.get(item.lineId)!,
+        difference: item.difference.toString(),
+      }));
+      await client.query(
+        `INSERT INTO ledger.recon_items
+           (book_id, statement_id, run_id, type, entry_id, statement_line_id, difference_minor)
+         SELECT $1, $2, $3, type::ledger.recon_type, entry_id, line_id, difference::bigint
+           FROM unnest($4::text[], $5::uuid[], $6::uuid[], $7::text[]) WITH ORDINALITY
+                AS i(type, entry_id, line_id, difference, n)
+          ORDER BY n`,
+        [
+          bookId,
+          statementId,
+          runId,
+          items.map((item) => item.type.toLowerCase()),
+          items.map((item) => item.entryId),
+          items.map((item) => item.lineId),
+          items.map((item) => item.difference),
+        ],
+      );
+      return {
+        ok: true,
+        run: {
+          id: runId,
+          statementId,
+          asOf: date,
+          status: result.status,
+          ledgerTotal: result.ledgerTotal.toString(),
+          bankTotal: result.bankTotal.toString(),
+          items,
+        },
+      };
+    });
+  }
+
+  /** A saved run and its items, in the order the matcher gave them. */
+  readRun(bookId: string, runId: string): Promise<RunOutcome> {
+    if (!UUID.test(bookId)) return Promise.resolve({ ok: false, code: 'BOOK_NOT_FOUND' });
+    if (!UUID.test(runId)) return Promise.resolve({ ok: false, code: 'RUN_NOT_FOUND' });
+    return this.read(async (client): Promise<RunOutcome> => {
+      await liveBook(client, bookId);
+      const run = await client.query<{
+        statement_id: string;
+        as_of: string;
+        status: 'clean' | 'breaks';
+        ledger_total_minor: string;
+        bank_total_minor: string;
+      }>(
+        `SELECT statement_id, as_of::text, status, ledger_total_minor::text, bank_total_minor::text
+           FROM ledger.recon_runs WHERE book_id = $1 AND id = $2`,
+        [bookId, runId],
+      );
+      const found = run.rows[0];
+      if (!found) throw new PostingRefused('RUN_NOT_FOUND');
+      const items = await client.query<{
+        type: string;
+        entry_id: string | null;
+        statement_line_id: string | null;
+        difference_minor: string;
+      }>(
+        `SELECT type::text, entry_id, statement_line_id, difference_minor::text
+           FROM ledger.recon_items WHERE run_id = $1 ORDER BY id`,
+        [runId],
+      );
+      return {
+        ok: true,
+        run: {
+          id: runId,
+          statementId: found.statement_id,
+          asOf: found.as_of,
+          status: found.status,
+          ledgerTotal: found.ledger_total_minor,
+          bankTotal: found.bank_total_minor,
+          items: items.rows.map((row) => ({
+            type: row.type.toUpperCase() as ItemType,
+            entryId: row.entry_id,
+            lineId: row.statement_line_id,
+            difference: row.difference_minor,
+          })),
+        },
+      };
+    });
   }
 
   /** Removes expired books. Returns how many, or 0 if the cleanup failed (it is logged). */
@@ -446,8 +742,8 @@ export class PostingService {
               ? payout(get(operation.walletId), get(cashId!), operation.amount)
               : transfer(get(operation.fromId), get(operation.toId), operation.amount);
         if (!decided.ok) throw new PostingRefused(decided.code);
-        const entryId = await writeEntry(client, bookId, decided.value);
-        return receipt(operation, operation.amount, entryId, null, decided.value.accounts);
+        const written = await writeEntry(client, bookId, decided.value);
+        return receipt(operation, operation.amount, written, null, decided.value.accounts);
       },
     });
   }
@@ -471,7 +767,7 @@ export class PostingService {
    * once connected, every error goes through postingErrorCode. A missing grant or a broken query is then
    * INTERNAL and logged, not BUSY, which would have the caller retry something that can never work.
    */
-  private async read<T extends { ok: true }>(
+  private async read<T extends { ok: boolean }>(
     work: (client: PoolClient) => Promise<T>,
   ): Promise<T | { ok: false; code: PostingErrorCode }> {
     const client = await this.connect();
@@ -502,17 +798,7 @@ export class PostingService {
   /** The steps every operation shares, in the order the class comment gives. */
   private async run(bookId: string, key: string, operation: Operation, plan: Plan): Promise<PostingOutcome> {
     const hash = requestHash(operation);
-
-    const client = await this.connect();
-    if (!client) return { ok: false, code: 'BUSY' };
-    // Set when the connection itself has failed, so it's thrown away instead of going back to the pool.
-    let broken = false;
-    try {
-      await client.query('BEGIN');
-      // SET LOCAL lasts until this transaction ends. A posting stuck behind one slow transaction then
-      // can't hold a pooled connection for ever.
-      await client.query(`SET LOCAL lock_timeout = '${Math.trunc(this.lockTimeoutMs)}ms'`);
-
+    return this.transaction(async (client): Promise<PostingOutcome> => {
       // 1. Claim the key. ON CONFLICT DO NOTHING waits for a copy that's still in flight, then inserts
       //    nothing if that copy committed. A plain INSERT would raise a duplicate-key error instead.
       const claimed = await client.query(
@@ -528,9 +814,7 @@ export class PostingService {
           'SELECT request_hash, response FROM ledger.idempotency_keys WHERE book_id = $1 AND key = $2',
           [bookId, key],
         );
-        // Ends the transaction before the connection goes back to the pool. Without it, the next posting
-        // to use this connection would inherit an open transaction.
-        await client.query('ROLLBACK');
+        // Nothing was written: the commit that ends this transaction commits nothing.
         const row = saved.rows[0];
         if (!row || row.request_hash !== hash) return { ok: false, code: 'KEY_REUSED' };
         if (!row.response) throw new Error(`key ${key} was saved without a response`);
@@ -539,12 +823,7 @@ export class PostingService {
 
       // 3. The book must still be live. The cleanup only runs now and then, so the database alone would
       //    still accept postings to an expired book until it's removed.
-      const book = await client.query<{ live: boolean }>(
-        'SELECT expires_at > clock_timestamp() AS live FROM ledger.books WHERE id = $1',
-        [bookId],
-      );
-      if (!book.rows[0]) throw new PostingRefused('BOOK_NOT_FOUND');
-      if (!book.rows[0].live) throw new PostingRefused('BOOK_EXPIRED');
+      await liveBook(client, bookId);
 
       // 4. What never changes, read without a lock.
       const lockIds = await plan.prepare(client);
@@ -611,8 +890,30 @@ export class PostingService {
         'UPDATE ledger.idempotency_keys SET response = $3 WHERE book_id = $1 AND key = $2 RETURNING response',
         [bookId, key, JSON.stringify(answer)],
       );
-      await client.query('COMMIT');
       return { ok: true, receipt: stored.rows[0]!.response };
+    });
+  }
+
+  /**
+   * One transaction, with the same handling for every operation that writes. No connection is BUSY. Any
+   * error rolls everything back and goes through postingErrorCode. The work's own answer is committed,
+   * a refusal included, because a refusal throws before it writes anything.
+   */
+  private async transaction<T extends { ok: boolean }>(
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T | { ok: false; code: PostingErrorCode }> {
+    const client = await this.connect();
+    if (!client) return { ok: false, code: 'BUSY' };
+    // Set when the connection itself has failed, so it's thrown away instead of going back to the pool.
+    let broken = false;
+    try {
+      await client.query('BEGIN');
+      // SET LOCAL lasts until this transaction ends. A posting stuck behind one slow transaction then
+      // can't hold a pooled connection for ever.
+      await client.query(`SET LOCAL lock_timeout = '${Math.trunc(this.lockTimeoutMs)}ms'`);
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
     } catch (error) {
       try {
         await client.query('ROLLBACK');
@@ -628,18 +929,76 @@ export class PostingService {
   }
 }
 
+/**
+ * Refuses a book that doesn't exist or has expired. The cleanup only runs now and then, so the database alone
+ * would still accept work on an expired book until it's removed.
+ */
+async function liveBook(client: PoolClient, bookId: string): Promise<void> {
+  const book = await client.query<{ live: boolean }>(
+    'SELECT expires_at > clock_timestamp() AS live FROM ledger.books WHERE id = $1',
+    [bookId],
+  );
+  if (!book.rows[0]) throw new PostingRefused('BOOK_NOT_FOUND');
+  if (!book.rows[0].live) throw new PostingRefused('BOOK_EXPIRED');
+}
+
+/**
+ * Our movements, in one statement: every entry's net effect on cash at bank, whatever its kind, plus in and
+ * minus out. Choosing entries by kind would miss a "transfer" that touched the bank. The date is the Lagos
+ * date the entry took effect, as text: pg would turn a date into a JavaScript Date at local midnight, and on
+ * a machine in Lagos 4 January would come back as 3 January at 23:00 UTC.
+ */
+export async function readMovements(client: Pick<PoolClient, 'query'>, bookId: string): Promise<Movement[]> {
+  const { rows } = await client.query<{
+    entry_id: string;
+    bank_ref: string | null;
+    net: string;
+    date: string;
+  }>(
+    `SELECT e.id AS entry_id, e.bank_ref,
+            sum(CASE p.direction WHEN 'debit' THEN p.amount_minor ELSE -p.amount_minor END)::text AS net,
+            (e.effective_at AT TIME ZONE 'Africa/Lagos')::date::text AS date
+       FROM ledger.journal_entries e
+       JOIN ledger.postings p ON p.entry_id = e.id
+       JOIN ledger.accounts a ON a.id = p.account_id AND a.type = 'cash_at_bank'
+      WHERE e.book_id = $1
+      GROUP BY e.id
+     HAVING sum(CASE p.direction WHEN 'debit' THEN p.amount_minor ELSE -p.amount_minor END) <> 0`,
+    [bookId],
+  );
+  return rows.map((row) => ({
+    entryId: row.entry_id,
+    bankRef: row.bank_ref,
+    amount: BigInt(row.net),
+    date: row.date,
+  }));
+}
+
+/** A statement line's label for the matcher, from its place on the statement: 1 is L0001. */
+function lineLabel(lineNo: number): string {
+  return `L${lineNo.toString().padStart(4, '0')}`;
+}
+
+function lineNumber(label: string): number {
+  // Built from digits only, so the unary plus can't produce NaN here. Number() is banned in this folder.
+  const digits = /^L(\d{4,})$/.exec(label);
+  if (!digits) throw new Error(`not a line label: ${label}`);
+  return +digits[1]!;
+}
+
 function receipt(
   operation: Operation,
   amount: bigint,
-  entryId: string | null,
+  entry: WrittenEntry | null,
   holdId: string | null,
   accounts: readonly Account[],
 ): Receipt {
   return {
     kind: operation.kind,
     amount: amount.toString(),
-    entryId,
+    entryId: entry?.id ?? null,
     holdId,
+    bankRef: entry?.bankRef ?? null,
     accounts: [...accounts]
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       .map((account) => ({
@@ -716,23 +1075,64 @@ async function checkHeld(client: Pick<PoolClient, 'query'>, accounts: readonly A
   }
 }
 
+/** An entry as written: its id, and its bank reference if it moved money at the bank. */
+export interface WrittenEntry {
+  id: string;
+  bankRef: string | null;
+}
+
+// Readable on a statement and in a phone call: no I, L, O or U, which are easy to misread.
+const REF_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const REF_PREFIX: Record<Posting['kind'], string> = {
+  deposit: 'DEP',
+  payout: 'PAY',
+  reversal: 'REV',
+  transfer: 'TRF',
+  capture: 'CAP',
+};
+
+/**
+ * A new bank reference, such as DEP-7K2M9QX4TB: 10 random characters, 50 bits. A clash with another entry in
+ * the same book is refused by the unique index, and the posting then fails as INTERNAL.
+ */
+export function newBankRef(kind: Posting['kind']): string {
+  const bytes = randomBytes(10);
+  let code = '';
+  for (const byte of bytes) code += REF_ALPHABET[byte % 32];
+  return `${REF_PREFIX[kind]}-${code}`;
+}
+
 /**
  * Writes the entry and its lines. After each line, the database's balance must equal the one the rules
  * worked out, and at the end the held balances must too. If they differ, the two copies of the rules
  * disagree, and nothing is committed.
  *
  * A capture names its hold and a reversal names its original. Migration 0002 refuses either without it.
+ * Every entry that touches cash at bank gets a bank reference, whatever its kind: that's how the bank's
+ * statement finds it. `effectiveDate` backdates the entry to 10:00 Lagos time on that day, for history only.
  */
 export async function writeEntry(
   client: Pick<PoolClient, 'query'>,
   bookId: string,
   posting: Posting,
-  links: { holdId?: string; reversesEntryId?: string } = {},
-): Promise<string> {
+  links: { holdId?: string; reversesEntryId?: string; effectiveDate?: string } = {},
+): Promise<WrittenEntry> {
+  const bankRef = posting.accounts.some((account) => account.type === 'cash_at_bank')
+    ? newBankRef(posting.kind)
+    : null;
   const entry = await client.query<{ id: string }>(
-    `INSERT INTO ledger.journal_entries (book_id, kind, hold_id, reverses_entry_id)
-     VALUES ($1, $2, $3, $4) RETURNING id`,
-    [bookId, posting.kind, links.holdId ?? null, links.reversesEntryId ?? null],
+    `INSERT INTO ledger.journal_entries (book_id, kind, hold_id, reverses_entry_id, bank_ref, effective_at)
+     VALUES ($1, $2, $3, $4, $5,
+             coalesce(($6::date + time '10:00') AT TIME ZONE 'Africa/Lagos', now()))
+     RETURNING id`,
+    [
+      bookId,
+      posting.kind,
+      links.holdId ?? null,
+      links.reversesEntryId ?? null,
+      bankRef,
+      links.effectiveDate ?? null,
+    ],
   );
   const entryId = entry.rows[0]!.id;
   for (const line of posting.lines) {
@@ -750,5 +1150,5 @@ export async function writeEntry(
     }
   }
   await checkHeld(client, posting.accounts);
-  return entryId;
+  return { id: entryId, bankRef };
 }
