@@ -11,7 +11,8 @@ export type RefusalCode =
   | 'ALREADY_REVERSED'
   | 'CANNOT_REVERSE_REVERSAL'
   | 'HOLD_NOT_ACTIVE'
-  | 'CAPTURE_TOO_LARGE';
+  | 'CAPTURE_TOO_LARGE'
+  | 'NOT_ENOUGH_HISTORY';
 
 export type Result<T> = { ok: true; value: T } | { ok: false; code: RefusalCode };
 
