@@ -222,3 +222,47 @@ without the trigger.
 **A refusal undoes its own clean-up.** I expected a capture of an expired hold to leave the hold marked expired. It doesn't:
 the refusal rolls back the whole transaction, the expiry with it. The money is still free in the balance read, which
 counts only holds that are active and not yet expired, and the next write that commits on that wallet marks it.
+
+## Step 6: the bank statement and the matcher
+
+Think of checking your bank app against your own notebook. You tick off every line that appears in both. What's left
+over is the interesting part: something you wrote that the bank never saw, or something the bank did that you never wrote.
+
+So a demo book can now make a pretend bank statement with mistakes planted in it, and a matcher finds and names each one:
+in transit, missing from the bank, missing from my ledger, a duplicate, a wrong amount, or late. The matcher is a pure
+function and never sees what was planted. Only the tests compare the two.
+
+**Panel question.** _Your books balance. Why would you still reconcile against the bank?_ Because balancing only proves
+the ledger agrees with itself. Every entry's debits equal its credits, but that says nothing about whether the bank saw
+the same thing. A deposit I recorded that never arrived still balances. So does a bank charge I never recorded, a
+payment the bank took twice, or an amount someone typed with two digits swapped. Reconciliation is the only check against
+someone else's record. Every item carries ours minus the bank's, and those differences add up to the whole gap between the
+two totals, so every kobo is explained or there's a bug.
+
+**Where the history comes from.** "Missing" and "late" need movements that are days old, and a new demo book is minutes
+old. So a book can be made with a third wallet, Corner Shop, and 12 deposits and payouts backdated over the last 10 working
+days. Ada and Bola are untouched, so every race still starts from exactly NGN 20,000.
+
+**The same rule on both sides hides its own mistakes.** The generator and the matcher both use the working-day rule, so a
+mistake in it would cancel out and "found what it planted" would still pass. That's why the hand-written cases matter more
+than the 1,200 generated statements: Friday to Monday is 1 working day, so an entry from Friday is in transit on Monday and
+missing on Tuesday. The calendar itself uses whole numbers only, and a test checks it against `Date` for every day of a
+century.
+
+**Dates are text.** `pg` turns a `date` into a JavaScript `Date` at local midnight, so on a machine set to Lagos time,
+4 January comes back as 3 January at 23:00 UTC. Every date is read with `::text` and kept as `YYYY-MM-DD`. An entry's
+date is its Lagos date, because 23:30 UTC on the 4th is already the 5th in Lagos. CI runs both suites again in Lagos time
+and in New York time.
+
+**Choosing by kind would miss things.** A movement is any entry's net effect on cash at bank. When I wrote a "transfer"
+from cash to a wallet straight into the database, it still showed up as missing from the bank. Picking deposits and
+payouts by kind would have hidden it.
+
+**What I broke.** I broke 25 things: the calendar, the matcher's rules, the date handling, the cleanup and each new
+constraint and trigger. 24 failed a test. The one that survives is removing the check inside the matcher that the
+differences add up. That check guards against a bug in the matcher itself, and with the rest of the matcher correct there's
+nothing for it to catch. When I also broke how duplicates are counted, the tests caught it.
+
+Before running them, I found four constraints with no test at all: a line number used twice on one statement, a line on
+another book's statement, an item naming a line from another statement, and an item on another book's run. They have
+tests now.

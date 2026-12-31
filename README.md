@@ -3,9 +3,10 @@
 A service that records money the way a bank does. Every movement is written as at least two lines that cancel
 out, history is never edited, and the books are checked against a bank statement.
 
-**Status: in progress, step 5 of 10.** The ledger's rules exist as tested pure functions, the database enforces them too,
-and deposits, transfers, payouts, holds, captures, releases and reversals post with row locks and safe retries. There are
-no HTTP routes yet. This README says what exists today, and grows with each step.
+**Status: in progress, step 6 of 10.** The ledger's rules exist as tested pure functions, the database enforces them too,
+and deposits, transfers, payouts, holds, captures, releases and reversals post with row locks and safe retries. A demo
+book can make a pretend bank statement with mistakes planted in it, and reconcile against it. There are no HTTP routes
+yet. This README says what exists today, and grows with each step.
 
 ## What it will show
 
@@ -36,7 +37,7 @@ below zero. A refusal comes back as a code, such as `INSUFFICIENT_FUNDS`, never 
 
 ## The database
 
-The schema is two plain SQL migrations in `apps/api/migrations`. The app connects as `ledger_app`, which can read
+The schema is three plain SQL migrations in `apps/api/migrations`. The app connects as `ledger_app`, which can read
 everything and add rows, and nothing more:
 
 - A balance moves only through triggers. The app can't insert or update one.
@@ -66,6 +67,32 @@ them.
 
 The balance read takes no lock. Available money is posted minus the holds that are active and not yet expired, so a hold
 that ran out frees its money at once, even before anything writes to that wallet.
+
+## Reconciling against the bank
+
+Think of ticking off your bank app against your own notebook. What's left over is the interesting part: something you
+wrote that the bank never saw, or something the bank did that you never wrote.
+
+A demo book made with history has a third wallet, Corner Shop, with deposits and payouts over the last 10 working days.
+A pretend statement for it can have any of six mistakes planted, each on a different movement. The matcher, a pure
+function, is never shown what was planted. It pairs our movements with the bank's lines by reference only, and names
+each one:
+
+| Item                  | Meaning                                                                     |
+| --------------------- | --------------------------------------------------------------------------- |
+| `MATCHED`             | Same amount, settled on time                                                |
+| `IN_TRANSIT`          | Not at the bank yet, but at most 1 working day old                          |
+| `MISSING_FROM_BANK`   | Not at the bank, and older than that                                        |
+| `MISSING_FROM_LEDGER` | At the bank with a reference we never wrote, such as a bank charge          |
+| `DUPLICATE_AT_BANK`   | The bank has a second copy                                                  |
+| `WRONG_AMOUNT`        | The bank has a different signed amount, money in where we said out included |
+| `LATE`                | Right amount, settled more than 1 working day later                         |
+
+Every item carries ours minus the bank's, and those differences add up to the whole gap between the two totals. So every
+kobo of the gap is explained. A movement is any entry's net effect on cash at bank, whatever its kind, and its date is
+the Lagos date it took effect.
+
+Out of scope: public holidays, and fixing a break from the screen.
 
 ## Layout
 
